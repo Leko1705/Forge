@@ -4,6 +4,7 @@ import ForgeLexer
 import ForgeParser
 import org.antlr.v4.runtime.BaseErrorListener
 import org.antlr.v4.runtime.CommonTokenStream
+import org.antlr.v4.runtime.ConsoleErrorListener
 import org.antlr.v4.runtime.ListTokenSource
 import org.antlr.v4.runtime.ParserRuleContext
 import org.antlr.v4.runtime.RecognitionException
@@ -209,6 +210,14 @@ private fun parseExpression(token: Token, from: Int, to: Int, listener: org.antl
     val start = token.startIndex + from
     val stop = token.startIndex + to
     val lexer = ForgeLexer(input)
+    // the lexer reads the token after the expression too (the rest of the string, for `"$name"`): its errors are not
+    // of the expression
+    lexer.removeErrorListeners()
+    lexer.addErrorListener(object : BaseErrorListener() {
+        override fun syntaxError(r: Recognizer<*, *>?, o: Any?, line: Int, col: Int, msg: String?, e: RecognitionException?) {
+            if (lexer._tokenStartCharIndex < stop) (listener ?: ConsoleErrorListener.INSTANCE).syntaxError(r, o, line, col, msg, e)
+        }
+    })
     input.seek(start)
     // the position of the first character: the string may span no lines, so it is on the line of the token
     lexer.line = token.line

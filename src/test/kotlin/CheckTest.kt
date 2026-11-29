@@ -385,6 +385,20 @@ class CheckTest {
     }
 
     @Test
+    fun aNameAtTheEndOfAStringIsNoSyntaxError() {
+        // the lexer of the interpolation reads the rest of the string, `"`, too: that is no error of the expression
+        val err = System.err
+        val captured = java.io.ByteArrayOutputStream()
+        System.setErr(java.io.PrintStream(captured, true))
+        try {
+            assertEquals(emptyList(), errors("fun f(s: str): str = \"a \$s\"\nfun g(s: str): str = \"\$s\" + \"\${s}\$s\""))
+        } finally {
+            System.setErr(err)
+        }
+        assertEquals("", captured.toString())
+    }
+
+    @Test
     fun importsJoinFiles() {
         val dir = createTempDirectory("forge-import").toFile()
         try {
