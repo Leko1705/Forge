@@ -95,6 +95,10 @@ class ForgeIdeCoreTest {
         val text = "node A(n: int)\nsyn A.x: int = \"text\"\nsyn A.y: Missing = 0"
         val errors = ForgeDiagnostics.analyze(ForgeSource(text, null), ForgeHost.DISK).filter { it.severity == ForgeSeverity.ERROR }
         assertEquals(setOf("\"text\"", "Missing"), errors.map { text.substring(it.range!!.start, it.range!!.end) }.toSet())
+        // a name in a type: the name, not the whole type
+        val nested = "record Scope { vars: Map<str, Local>, next: int }"
+        val unknown = ForgeDiagnostics.analyze(ForgeSource(nested, null), ForgeHost.DISK).filter { it.severity == ForgeSeverity.ERROR }
+        assertEquals(listOf("Local"), unknown.map { nested.substring(it.range!!.start, it.range!!.end) })
     }
 
     @Test

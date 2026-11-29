@@ -371,6 +371,20 @@ class CheckTest {
     }
 
     @Test
+    fun anUnknownTypeIsReportedAtItsName() {
+        fun spans(source: String): List<Pair<Int, Int>> {
+            val context = Context()
+            Analyzer.instance(context).analyze(source.parseForge())
+            return Log.instance(context).diagnostics.filter { "can not find 'Local'" in it.message }
+                .map { it.span!!.startCol to it.span!!.endCol }
+        }
+        // `Local`, not the whole `Map<str, Local>`
+        assertEquals(listOf(30 to 35), spans("record Scope { vars: Map<str, Local>, next: int }"))
+        assertEquals(listOf(20 to 25), spans("fun f(x: (int, List<Local?>)): int = 1"))
+        assertEquals(listOf(20 to 25), spans("node N(v: Map<str, (Local)>)"))
+    }
+
+    @Test
     fun importsJoinFiles() {
         val dir = createTempDirectory("forge-import").toFile()
         try {
