@@ -64,6 +64,12 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
     fun candidates(): List<ForgeCandidate> {
         // the program as it is, with the dummy identifier: what an expression is, what a receiver's type is
         ForgeSemantics.analyze(text, file, host) { analysis -> complete(analysis, full = true) }?.let { return it }
+        // `contrib N -> this.|` without its `= value` yet: analyzed with one
+        contribWithoutValue()?.let { completed ->
+            ForgeCompletion(completed, offset, file, host).let { c ->
+                ForgeSemantics.analyze(completed, file, host) { analysis -> c.complete(analysis, full = true) }
+            }?.let { return it }
+        }
         // an incomplete declaration can not be analyzed: the rest of the program can, without it
         val (start, end) = declarationRange()
         val blanked = text.substring(0, start) + text.substring(start, end).replace(Regex("[^\\n]"), " ") + text.substring(end)
@@ -91,6 +97,16 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
         val start = (caretLine downTo 0).map { lineStarts[it] }.firstOrNull(::startsDeclaration) ?: 0
         val end = lineStarts.drop(caretLine + 1).firstOrNull(::startsDeclaration) ?: text.length
         return start to end
+    }
+
+    /** [text] with ` = null` after the contribution of the caret if it has no value yet, else `null`. */
+    private fun contribWithoutValue(): String? {
+        val (start, end) = declarationRange()
+        val inDeclaration = tokens.filter { it.type != Token.EOF && it.startIndex >= start && it.stopIndex < end }
+        if (inDeclaration.firstOrNull()?.type != ForgeLexer.CONTRIB || inDeclaration.any { it.type == ForgeLexer.ASSIGN }) return null
+        val last = inDeclaration.lastOrNull { it.channel == Token.DEFAULT_CHANNEL } ?: return null
+        if (last.stopIndex + 1 < offset) return null
+        return text.substring(0, last.stopIndex + 1) + " = null" + text.substring(last.stopIndex + 1)
     }
 
     /** The terminal of the caret's token in [tree], with its parents. */
@@ -167,10 +183,12 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
                     val enum = globals?.types?.firstOrNull { it.name == context.receiver.text } as? EnumSymbol
                     return enum?.items.orEmpty().map(::enumItem)
                 }
+                // the collection attributes first; the other members continue the receiver, `this.root.diagnostics`
                 is ForgeParser.ContribContext -> if (token === context.collName) {
                     val type = context.receiver.typeOrNull ?: return emptyList()
-                    val node = globals?.symTab?.get(type) as? NodeSymbol ?: return emptyList()
-                    return globals.typeMap.nodeAttributes[node].orEmpty().filterIsInstance<CollSymbol>().map { attribute(it) }
+                    val node = globals?.symTab?.get(type) as? NodeSymbol
+                    val collections = node?.let { globals.typeMap.nodeAttributes[it] }.orEmpty().filterIsInstance<CollSymbol>().map { attribute(it) }
+                    return (collections + members(analysis, context.receiver)).distinctBy { it.name to it.call }
                 }
                 else -> {}
             }
@@ -232,6 +250,10 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
         // an expression: locals, constants, functions, types, and the keywords of expressions
         val inFlow = generateSequence(context) { it.parent as? ParserRuleContext }.any { it is ForgeParser.FlowDefContext }
         return buildList {
+            // in the value of a contribution: the collection so far, by its name if it has no alias
+            generateSequence(context) { it.parent as? ParserRuleContext }.filterIsInstance<ForgeParser.ContribContext>().firstOrNull()
+                ?.takeIf { it.alias == null && it.value != null && token != null && token.startIndex >= it.value.start.startIndex }
+                ?.let { c -> add(ForgeCandidate(c.collName.text, ForgeCandidateKind.LOCAL_VARIABLE, (c.symbol as? CollSymbol)?.type?.display())) }
             addAll(locals(tree))
             globals?.let { g ->
                 g.constants.forEach { add(ForgeCandidate(qualified(it.name), ForgeCandidateKind.CONSTANT, it.type.display())) }

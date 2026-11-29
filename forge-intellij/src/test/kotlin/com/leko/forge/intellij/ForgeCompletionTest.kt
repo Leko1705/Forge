@@ -83,6 +83,21 @@ class ForgeCompletionTest : BasePlatformTestCase() {
         myFixture.checkResult("$program\nfun f(s: str?): str? = s?.upper()")
     }
 
+    fun testContributions() {
+        val decls = "node Root(exprs: List<Expr>)\ncoll Root.diagnostics: List<Diagnostic> = []\ncoll Root.names: List<str> = []\n" +
+            "inh root: Root = fail(\"no root\")\ninh Root.root { exprs[i] <- this }\n"
+        // the receiver, before `.diagnostics` and without it
+        assertContains(complete(decls + "contrib Num -> this.<caret>.diagnostics = []"), "root", "depth")
+        assertContains(complete(decls + "contrib Num -> this.<caret>"), "root", "depth")
+        // the collections of the receiver
+        assertContains(complete(decls + "contrib Num -> this.root.<caret>"), "diagnostics", "names")
+        assertContains(complete(decls + "contrib Num -> this.root.<caret> = []"), "diagnostics", "names")
+        // the value: the collection so far
+        myFixture.configureByText("a.forge", "$program\n${decls}contrib Num -> this.root.diagnostics = diagnos<caret>")
+        myFixture.completeBasic()
+        assertTrue(myFixture.editor.document.text, myFixture.editor.document.text.endsWith("= diagnostics"))
+    }
+
     fun testEnumConstants() {
         assertContains(complete("syn Num.type: Type = Type.<caret>"), "INT", "ERROR")
         assertContains(complete("fun f(t: Type): bool = match t { Type.<caret> -> true  _ -> false }"), "INT", "ERROR")

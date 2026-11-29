@@ -180,6 +180,28 @@ class ForgeIdeCoreTest {
     }
 
     @Test
+    fun completesContributions() {
+        val d = ForgeCompletion.DUMMY_PREFIX
+        val base = "import \"std\"\nnode Root(ids: List<Identifier>)\nnode Identifier(name: str)\nrecord Diagnostic { msg: str }\n" +
+            "coll Root.diagnostics: List<Diagnostic> = []\ninh root: Root? = null\ninh Root.root { ids[i] <- this }\n"
+        fun names(line: String, typed: String = ""): Set<String> {
+            val text = base + line.replace("|", typed + d)
+            val offset = text.indexOf(d)
+            return ForgeCompletion(text, offset, null, ForgeHost.DISK).candidates().map { it.name }.toSet()
+        }
+        // the value: what the collection is so far, by its name or alias
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.diagnostics = |", "diagnos"))
+        assertTrue("d" in names("contrib Identifier -> this.root!!.diagnostics as d = |"))
+        // the receiver
+        assertTrue("root" in names("contrib Identifier -> this.| = []", "ro"))
+        assertTrue("root" in names("contrib Identifier -> this.|.diagnostics = []", "ro"))
+        assertTrue("root" in names("contrib Identifier -> this.|"))
+        // the collection
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.| = []", "di"))
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.|"))
+    }
+
+    @Test
     fun theProjectTemplatesAreCorrectPrograms() {
         for (kind in ForgeProjectKind.entries) for (target in ForgeTarget.entries) {
             val files = ForgeProjectTemplate.textFiles(ForgeProjectOptions("my-lang", kind, target))
