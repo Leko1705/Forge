@@ -2,6 +2,8 @@ package com.leko.forge.ide.diagnostics
 
 import ForgeParser
 import com.leko.forge.analysis.Dependency
+import com.leko.forge.analysis.missingSynAttributeImplementationFor
+import com.leko.forge.types.displayName
 import com.leko.forge.attr.Attr
 import com.leko.forge.attr.clearTreeAttributes
 import com.leko.forge.attr.symbol
@@ -24,9 +26,11 @@ import java.util.logging.Level
 
 /**
  * How bad a [ForgeProblem] is; [INFO] for the compiler's notes. [TODO] is no problem but a call of `TODO`, which
- * editors color like a TODO comment (yellow, as Kotlin's `TODO()`), not as a warning.
+ * editors color like a TODO comment (yellow, as Kotlin's `TODO()`), not as a warning. [ASSIST] is no problem either,
+ * but changes editors offer where it is ([ForgeProblem.fixes]) without showing anything, e.g. the cases a `match`
+ * of an enum does not have.
  */
-enum class ForgeSeverity { ERROR, WARNING, INFO, TODO }
+enum class ForgeSeverity { ERROR, WARNING, INFO, TODO, ASSIST }
 
 /** The characters from [start] to [end] (exclusive) of a text. */
 data class ForgeTextRange(val start: Int, val end: Int) {
@@ -47,7 +51,15 @@ data class ForgeProblem(
     val text: String? = null,
     /** Changes that fix it, e.g. creating a function that is missing. */
     val fixes: List<ForgeFix> = emptyList(),
+    /**
+     * For a syn attribute of an interface that nodes do not implement: the nodes, in the first of their problems (the
+     * others have none, as they are at the same place); editors offer to implement it for them.
+     */
+    val unimplemented: List<ForgeUnimplemented> = emptyList(),
 )
+
+/** A syn attribute `owner.attribute: type` of an interface that [node] does not implement. */
+data class ForgeUnimplemented(val node: String, val owner: String, val attribute: String, val type: String)
 
 /** The text of a file to analyze, with the file on disk its imports are relative to. */
 data class ForgeSource(val text: String, val file: File?)
@@ -91,6 +103,8 @@ object ForgeDiagnostics {
 
         var fixes: List<ForgeFix> = emptyList()
         var todos: List<ForgeProblem> = emptyList()
+        var assists: List<ForgeProblem> = emptyList()
+        var unimplemented: List<ForgeUnimplemented> = emptyList()
         val diagnostics = try {
             synchronized(ForgeSemantics.lock) {
                 try {
@@ -105,6 +119,10 @@ object ForgeDiagnostics {
                     // while the attributes of the analysis are there
                     fixes = ForgeMissingDeclarations(context, source.text).fixes(main)
                     todos = todos(main)
+                    assists = ForgeMatchCases(context, source.text).assists(main)
+                    unimplemented = Dependency.instance(context).unimplemented.map { (node, syn) ->
+                        ForgeUnimplemented(node.name, syn.owner.name, syn.name, syn.type.toString())
+                    }
                     Log.instance(context).diagnostics.toList()
                 } finally {
                     clearTreeAttributes()
@@ -119,7 +137,10 @@ object ForgeDiagnostics {
         }
 
         problems += todos
+        problems += assists
         val mainPath = source.file?.canonicalPath
+        // the attributes whose nodes are given to a problem already
+        val offered = mutableSetOf<Pair<String, String>>()
         for (d in diagnostics) {
             val severity = when (d.severity) {
                 Severity.ERROR -> ForgeSeverity.ERROR
@@ -129,15 +150,22 @@ object ForgeDiagnostics {
             val message = "${d.message} [${d.code}]"
             val span = d.span
             val spanPath = span?.source?.let { runCatching { File(it).canonicalPath }.getOrNull() }
+            // the nodes to implement the attribute for, if this is the first error of one that nodes do not implement
+            val missing = unimplemented.find { d.message == missingSynAttributeImplementationFor(null, it.node, "${it.owner}.${it.attribute}").message }
+                ?.takeIf { offered.add(it.owner to it.attribute) }
+                ?.let { first -> unimplemented.filter { it.owner == first.owner && it.attribute == first.attribute } }
+                .orEmpty()
+                // as they are written
+                .map { it.copy(node = displayName(it.node), owner = displayName(it.owner)) }
             problems += when {
-                span == null || span.startLine <= 0 -> ForgeProblem(severity, message, null)
+                span == null || span.startLine <= 0 -> ForgeProblem(severity, message, null, unimplemented = missing)
                 // in this file: the main tree has the path of the file, or no source name without a file
                 span.source == null || spanPath == mainPath -> {
                     val range = positions.range(span)
-                    ForgeProblem(severity, message, range, d.message, fixes.filter { it.name >= range.start && it.name < range.end }.distinctBy { it.title })
+                    ForgeProblem(severity, message, range, d.message, fixes.filter { it.name >= range.start && it.name < range.end }.distinctBy { it.title }, missing)
                 }
                 // in an imported file: on its import, or on the file if it is imported indirectly
-                else -> ForgeProblem(severity, "${File(span.source!!).name}:${span.startLine}:${span.startCol}: $message", imports[spanPath])
+                else -> ForgeProblem(severity, "${File(span.source!!).name}:${span.startLine}:${span.startCol}: $message", imports[spanPath], unimplemented = missing)
             }
         }
         return problems

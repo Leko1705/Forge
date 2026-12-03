@@ -37,6 +37,126 @@ class CheckTest {
     """
 
     @Test
+    fun safeCallsAreOfOptionalTypes() {
+        val chain = "record R { a: int, next: R?, s: str? }\nfun R.twice(): int = this.a * 2\n"
+        assertEquals(emptyList(), errors(chain + "fun f(r: R?): int? = r?.a\nfun g(r: R?): int? = r?.next?.twice()\n" +
+            "fun h(r: R?): str = r?.s?.upper() ?: \"-\"\nfun k(r: R?): R? = r?.next"))
+        // the result may be null
+        assertError("expected type 'int' but got int?", chain + "fun f(r: R?): int = r?.a")
+        // a safe call does not cover the rest of the chain, as in Kotlin
+        assertError("expected type 'R' but got R?", chain + "fun f(r: R?): int? = r?.next.a")
+        // on a value that is never null: a warning, and the type of the member
+        val context = Context()
+        Analyzer.instance(context).analyze((chain + "fun f(r: R): int = r?.a").parseForge())
+        val diagnostics = Log.instance(context).diagnostics
+        assertEquals(emptyList(), diagnostics.filter { it.severity == Severity.ERROR }.map { it.message })
+        assertTrue(diagnostics.any { it.severity == Severity.WARNING && "unnecessary safe call" in it.message }, diagnostics.toString())
+    }
+
+    private fun warnings(source: String): List<String> {
+        val context = Context()
+        Analyzer.instance(context).analyze(source.parseForge())
+        return Log.instance(context).diagnostics.filter { it.severity == Severity.WARNING }.map { it.message }
+    }
+
+    @Test
+    fun aValueIsNotNullWhereAConditionShowsIt() {
+        assertEquals(emptyList(), errors(
+            "record R { a: int, next: R? }\n" +
+            "fun f(x: int?): int = if x != null then x + 1 else 0\n" +
+            "fun g(x: int?): int = if x == null then 0 else x * 2\n" +
+            "fun h(r: R?): int = if r != null && r.next != null then r.next.a else -1\n" +
+            "fun k(x: int?): bool = x == null || x > 3\n" +
+            "fun l(x: int?, y: int?): int = if !(x == null || y == null) then x + y else 0\n" +
+            "fun m(x: int?): List<int> = if x != null then [1].map { it + x } else []\n" +
+            "node Fn(body: Expr)\nnode Expr\nnode Return(expr: Expr): Expr\ninh function: Fn? = null\ncoll Fn.returned: int? = null\n" +
+            "contrib Return -> this.function!!.returned = if returned != null then returned + 1 else 0"))
+        // where the condition does not show it
+        assertError("can not apply '+' on int? and int", "fun f(x: int?): int = if x == null then x + 1 else 0")
+        assertError("can not apply '+' on int? and int", "fun f(x: int?, y: int?): int = if x != null || y != null then x + 1 else 0")
+        assertError("can not apply '+' on int and int?", "fun f(x: int?): int = (if x != null then 1 else 0) + x")
+    }
+
+    @Test
+    fun checksOfValuesThatAreNeverNullAreWarnings() {
+        assertEquals(listOf("unnecessary '!!': the value is a 'int', which is never null"), warnings("fun f(x: int): int = x!!"))
+        // also after a smart cast
+        assertEquals(listOf("unnecessary '!!': the value is a 'int', which is never null"), warnings("fun f(x: int?): int = if x != null then x!! else 0"))
+        assertEquals(listOf("the condition is always false: the value is a 'int', which is never null"), warnings("fun f(x: int): bool = x == null"))
+        assertEquals(listOf("the condition is always true: the value is a 'int', which is never null"), warnings("fun f(x: int): bool = null != x"))
+        assertEquals(emptyList(), warnings("fun f(x: int?): int = x!!\nfun g(x: int?): bool = x == null\nfun <T> h(x: T): bool = x == null"))
+    }
+
+    @Test
+    fun anOptionalTypeWhoseValuesAreNeverNullIsAWarning() {
+        val nodes = "node Expr\nnode Function(body: Expr)\nnode Return(e: Expr): Expr\n"
+        assertEquals(listOf("unnecessary '?': no value of attribute 'function' is null, so it can be a 'Function'"), warnings(nodes +
+            "inh function: Function? = fail(\"outside\")\ninh Function.function { body <- this }"))
+        assertEquals(listOf("unnecessary '?': no value of function 'f' is null, so it can be a 'int'"), warnings("fun f(x: int): int? = x + 1"))
+        assertEquals(listOf("unnecessary '?': no value of constant 'c' is null, so it can be a 'int'"), warnings("const c: int? = 1"))
+        // all the equations of a syn attribute
+        assertEquals(2, warnings(nodes + "syn Expr.size: int? = 1\nsyn Return.size: int? = 2").size)
+        assertEquals(emptyList(), warnings(nodes +
+            "syn Expr.size: int? = 1\nsyn Return.size: int? = null\n" +
+            "inh depth: int? = null\ninh function: Function? = fail(\"outside\")\n" +
+            "coll Function.returned: int? = null\ncontrib Return -> this.function!!.returned = 1\n" +
+            "fun g(x: int?): int? = x\nfun <T> first(xs: List<T>): T? = xs[0]\nfun todo(): int? = TODO(\"later\")"))
+    }
+
+    @Test
+    fun anElvisOnAValueThatIsNeverNullIsAWarning() {
+        assertEquals(listOf("unnecessary '?:': the left side is a 'int', which is never null"), warnings("fun f(x: int): int = x ?: 0"))
+        assertEquals(emptyList(), warnings("fun f(x: int?): int = x ?: 0\nfun <T> g(x: T, d: T): T = x ?: d\nfun h(): int = null ?: 1"))
+    }
+
+    private val types = "enum Type { Any, Integer, Array(of: Type), Pair(a: Type, b: Type) }\n"
+
+    @Test
+    fun matchesCoverEveryValue() {
+        assertEquals(emptyList(), errors(types +
+            // overlapping cases are fine: the first that matches wins
+            "fun f(t: Type, k: Type): Type? = match (t, k) { (Type.Any, _) -> Type.Any  (_, Type.Any) -> Type.Any  (Type.Array(r), Type.Integer) -> r  _ -> null }\n" +
+            "fun g(t: Type): int = match t { Type.Any -> 0  Type.Integer -> 1  Type.Array(Type.Any) -> 2  Type.Array(_) -> 3  Type.Pair(_, _) -> 4 }\n" +
+            "fun h(xs: List<int>): int = match xs { [] -> 0  [x] -> x  h :: _ -> h }\n" +
+            "fun b(v: bool, w: bool): int = match (v, w) { (true, true) -> 1  (false, _) -> 2  (_, false) -> 3 }\n" +
+            "fun o(t: Type?): int = match t { null -> 0  Type.Any -> 1  _ -> 2 }"))
+        assertError("'Type.Integer' is not matched", types + "fun f(t: Type): int = match t { Type.Any -> 0  Type.Array(_) -> 1  Type.Pair(_, _) -> 2 }")
+        assertError("'Type.Array(Type.Integer)' is not matched", types +
+            "fun f(t: Type): int = match t { Type.Any -> 0  Type.Integer -> 0  Type.Array(Type.Any) -> 1  Type.Array(Type.Array(_)) -> 2  Type.Array(Type.Pair(_, _)) -> 2  Type.Pair(_, _) -> 3 }")
+        assertError("'(Type.Integer, Type.Integer)' is not matched", types + "fun f(t: Type, k: Type): int = match (t, k) { (Type.Any, _) -> 1  (_, Type.Any) -> 2  (Type.Array(_), _) -> 3  (Type.Pair(_, _), _) -> 4 }")
+        assertError("'_ :: _ :: _' is not matched", "fun f(xs: List<int>): int = match xs { [] -> 0  [a] -> a }")
+        assertError("'null' is not matched", types + "fun f(t: Type?): int = match t { Type.Any -> 1  Type.Integer -> 2  Type.Array(_) -> 3  Type.Pair(_, _) -> 4 }")
+        assertError("'_' is not matched", "fun f(n: int): str = match n { 0 -> \"zero\"  1 -> \"one\" }")
+        // a case with a guard covers nothing
+        assertError("'true' is not matched", "fun f(v: bool): int = match v { true if v -> 1  false -> 2 }")
+    }
+
+    @Test
+    fun everyCaseOfAMatchCanBeReached() {
+        assertError("unreachable case", types + "fun f(t: Type): int = match t { Type.Any -> 1  Type.Any -> 2  _ -> 3 }")
+        assertError("unreachable case", types + "fun f(t: Type, k: Type): int = match (t, k) { (Type.Any, _) -> 1  (Type.Any, Type.Integer) -> 2  _ -> 3 }")
+        assertError("unreachable case", "fun f(n: int): int = match n { 0 -> 1  0 -> 2  _ -> 3 }")
+        // `_ ->` after cases that match everything
+        assertError("unreachable case", "fun f(v: bool): int = match v { true -> 1  false -> 2  _ -> 3 }")
+        // also a case with a guard
+        assertError("unreachable case", types + "fun f(t: Type): int = match t { Type.Any -> 1  Type.Any if true -> 2  _ -> 3 }")
+    }
+
+    @Test
+    fun namesInAListMustDiffer() {
+        assertError("field 'rhs' already defined for node Sub", "node Expr\nnode Sub(rhs: Expr, rhs: Expr): Expr")
+        assertError("field 'a' already defined for record R", "record R { a: int, a: str }")
+        assertError("field 'a' already defined for X", "enum E { X(a: int, a: int) }")
+        assertError("item 'A' already defined for enum E", "enum E { A, A }")
+        assertError("parameter 'x' already defined for f", "fun f(x: int, x: int): int = x")
+        assertError("parameter 'y' already defined for P.g", "record P { a: int }\nfun P.g(y: int, y: int): int = y")
+        assertError("parameter 'a' already defined for the lambda", "fun k(): (int, int) -> int = { a, a -> a }")
+        assertError("field 'a' already defined for node m::X", "mod m { node X(a: int, a: int) }")
+        // `_` is no name
+        assertEquals(emptyList(), errors("fun k(): (int, int) -> int = { _, _ -> 1 }"))
+    }
+
+    @Test
     fun theTypesOfFieldsMustExist() {
         assertError("can not find 'Stmt'", "node Program(stmts: List<Stmt>)")
         assertError("can not find 'Missing'", "record R { a: Missing? }")
@@ -248,6 +368,34 @@ class CheckTest {
     fun membersOfConstructedValues() {
         assertEquals(emptyList(), errors("node A(v: int)\nsyn A.d: int = this.v\nfun f(): int = A(1).d + A(2).v"))
         assertEquals(emptyList(), errors("record R { x: int }\nfun f(): int = R(1).x"))
+    }
+
+    @Test
+    fun anUnknownTypeIsReportedAtItsName() {
+        fun spans(source: String): List<Pair<Int, Int>> {
+            val context = Context()
+            Analyzer.instance(context).analyze(source.parseForge())
+            return Log.instance(context).diagnostics.filter { "can not find 'Local'" in it.message }
+                .map { it.span!!.startCol to it.span!!.endCol }
+        }
+        // `Local`, not the whole `Map<str, Local>`
+        assertEquals(listOf(30 to 35), spans("record Scope { vars: Map<str, Local>, next: int }"))
+        assertEquals(listOf(20 to 25), spans("fun f(x: (int, List<Local?>)): int = 1"))
+        assertEquals(listOf(20 to 25), spans("node N(v: Map<str, (Local)>)"))
+    }
+
+    @Test
+    fun aNameAtTheEndOfAStringIsNoSyntaxError() {
+        // the lexer of the interpolation reads the rest of the string, `"`, too: that is no error of the expression
+        val err = System.err
+        val captured = java.io.ByteArrayOutputStream()
+        System.setErr(java.io.PrintStream(captured, true))
+        try {
+            assertEquals(emptyList(), errors("fun f(s: str): str = \"a \$s\"\nfun g(s: str): str = \"\$s\" + \"\${s}\$s\""))
+        } finally {
+            System.setErr(err)
+        }
+        assertEquals("", captured.toString())
     }
 
     @Test

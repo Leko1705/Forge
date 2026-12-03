@@ -1,0 +1,1740 @@
+// tscript.forge: TScript, compiled to the bytecode of the TScript virtual machine (Tscript9).
+//
+//   module hello;
+//
+//   class Greeter {
+//       public:
+//       var name;
+//       constructor(name) { this.name = name; }
+//       function greet() { print("hello " + name); }
+//   }
+//
+//   for var i in 0:3 do Greeter("world " + i).greet();
+//
+// The front end: a parser, scopes and the registers of variables as inherited attributes, types as synthesized
+// attributes, diagnostics as a collection. The back end: synthesized attributes that build the instructions of
+// every function, the constant pool as the constants these instructions use, and the bytes of a .tscriptc file
+// (see docs/runtime_specifications.md and docs/tscript_bytecode_instructions.md of Tscript9). The compiler
+// follows the one of Tscript9 in Java: the same names are resolved to the same registers and members, and a
+// program behaves the same.
+
+// ==== syntax tree ===============================================================================
+
+enum Modifier {
+    PUBLIC,
+    PRIVATE,
+    PROTECTED,
+    STATIC,
+    NATIVE,
+    OVERRIDDEN,
+    ABSTRACT,
+    CONSTANT
+}
+fun Modifier.str(): str = match this {
+    Modifier.PUBLIC -> "public"
+    Modifier.PRIVATE -> "private"
+    Modifier.PROTECTED -> "protected"
+    Modifier.STATIC -> "static"
+    Modifier.NATIVE -> "native"
+    Modifier.OVERRIDDEN -> "overridden"
+    Modifier.ABSTRACT -> "abstract"
+    Modifier.CONSTANT -> "const"
+}
+val Modifier.isVisibility: bool = match this {
+    Modifier.PUBLIC -> true
+    Modifier.PRIVATE -> true
+    Modifier.PROTECTED -> true
+    _ -> false
+}
+
+trait BinOp {
+    val lhs: Expr
+    val rhs: Expr
+}
+
+// `module` is the name declared with `module a.b;` ("" if there is none)
+node CompilationUnit(module: str, imports: List<Import>, stmts: List<Stmt>)
+node Import(path: List<str>)              // import a.b;  from a import b.c;  is  import a.b.c;
+
+node Stmt
+node Def
+node Expr
+
+node Int(value: int): Expr
+node Real(value: str): Expr               // the text of the literal: its double is written to the pool
+node Bool(value: bool): Expr
+node String(value: str): Expr
+node Null(): Expr
+node Identifier(name: str): Expr
+node This(): Expr
+node Super(accessed: str): Expr
+node Member(owner: Expr, member: str): Expr
+node Subscription(subscribed: Expr, key: Expr): Expr
+node Range(from: Expr, to: Expr): Expr
+node Neg(expr: Expr): Expr
+node Pos(expr: Expr): Expr
+node Not(expr: Expr): Expr
+node Array(content: List<Expr>): Expr
+node Dictionary(content: List<Entry>): Expr
+node Entry(key: Expr, value: Expr)
+node Call(called: Expr, arguments: List<Argument>): Expr
+node Argument(name: str?, value: Expr)    // name = value passes the argument by name
+node Assign(assigned: Expr, value: Expr): Expr
+node GetType(expr: Expr): Expr            // typeof x
+node IsTypeOf(expr: Expr, checkedType: Expr): Expr   // x typeof T
+node Lambda(closures: List<Closure>, parameters: List<Parameter>, body: Block): Expr
+node Closure(name: str, value: Expr)      // function [name = value](...) { ... }
+
+node Add(lhs: Expr, rhs: Expr): Expr
+node Sub(lhs: Expr, rhs: Expr): Expr
+node Mul(lhs: Expr, rhs: Expr): Expr
+node Div(lhs: Expr, rhs: Expr): Expr
+node IDiv(lhs: Expr, rhs: Expr): Expr
+node Mod(lhs: Expr, rhs: Expr): Expr
+node Pow(lhs: Expr, rhs: Expr): Expr
+node Shl(lhs: Expr, rhs: Expr): Expr
+node Shr(lhs: Expr, rhs: Expr): Expr
+node UShr(lhs: Expr, rhs: Expr): Expr
+node And(lhs: Expr, rhs: Expr): Expr
+node Or(lhs: Expr, rhs: Expr): Expr
+node Xor(lhs: Expr, rhs: Expr): Expr
+node Eq(lhs: Expr, rhs: Expr): Expr
+node Ne(lhs: Expr, rhs: Expr): Expr
+node Lt(lhs: Expr, rhs: Expr): Expr
+node Gt(lhs: Expr, rhs: Expr): Expr
+node Le(lhs: Expr, rhs: Expr): Expr
+node Ge(lhs: Expr, rhs: Expr): Expr
+
+node Block(stmts: List<Stmt>): Stmt
+node ExprStmt(expr: Expr): Stmt
+node While(cond: Expr, body: Stmt): Stmt
+node DoWhile(cond: Expr, body: Stmt): Stmt
+node For(iterable: Expr, var: str?, body: Stmt): Stmt
+node IfElse(cond: Expr, _then: Stmt, _else: Stmt?): Stmt
+node Switch(expr: Expr, cases: List<Case>): Stmt
+node Case(expr: Expr?, body: Stmt)        // without an expression: the default case
+node TryCatch(try: Stmt, var: str, catch: Stmt): Stmt
+node Break(): Stmt
+node Continue(): Stmt
+node Return(expr: Expr): Stmt
+node Throw(expr: Expr): Stmt
+node Use(expr: Expr, name: str?): Stmt    // use e;  from e use a.b;  is  use e.a.b named b
+node VarDefs(mutable: bool, defs: List<VarDef>): Stmt
+node VarDef(name: str, value: Expr): Stmt
+
+// native and abstract functions have no body
+node Function(modifiers: List<Modifier>, name: str, parameters: List<Parameter>, body: Block?): Def
+for Function impl Stmt
+node Parameter(name: str, value: Expr?)
+node Namespace(modifiers: List<Modifier>, name: str, content: List<Def>): Def
+for Namespace impl Stmt
+node Class(modifiers: List<Modifier>, name: str, super: List<str>?, content: List<Section>): Def
+for Class impl Stmt
+node Section(visibility: Modifier, members: List<Def>)    // public: ... in a class
+node Field(modifiers: List<Modifier>, name: str, value: Expr?): Def
+// callsSuper: the constructor has `: super(...)`, with the arguments superArgs
+node Constructor(modifiers: List<Modifier>, parameters: List<Parameter>, callsSuper: bool, superArgs: List<Argument>, body: Block): Def
+
+// ==== parser ====================================================================================
+
+parser TScript skip '(\s|#\*[\s\S]*?\*#|#[^\n]*)+'
+keywords
+    'true' 'false' 'null' 'function' 'return' 'native' 'class' 'enum' 'constructor'
+    'public' 'private' 'protected' 'abstract' 'overridden' 'static' 'this' 'super' 'var' 'const'
+    'if' 'switch' 'case' 'default' 'then' 'else' 'while' 'do' 'for' 'in' 'break' 'continue'
+    'try' 'catch' 'throw' 'typeof' 'and' 'or' 'xor' 'not' 'module' 'import' 'from' 'use' 'namespace'
+
+rule TScript.program: CompilationUnit -> m:moduleDecl? imports:importDecl* stmts:stmt* { CompilationUnit(m ?: "", imports, stmts) }
+rule TScript.moduleDecl: str -> 'module' p:path ';' { p.join(".") }
+rule TScript.importDecl: Import ->
+      'import' p:path ';' { Import(p) }
+    | 'from' f:path 'import' p:path ';' { Import(f ++ p) }
+rule TScript.path: List<str> -> first:ident rest:('\.' ident)* { [first] ++ rest }
+rule TScript.ident: str -> '[A-Za-z_][A-Za-z_0-9]*'
+
+rule TScript.block: Block -> '\{' stmts:stmt* '\}' { Block(stmts) }
+
+rule TScript.stmt: Stmt
+rule TScript.stmt: Function -> h:fnHead b:block { Function([], h.0, h.1, b) }
+rule TScript.stmt: Function -> 'native' 'function' n:ident ';' { Function([Modifier.NATIVE], n, [], null) }
+rule TScript.stmt: Function -> 'abstract' 'function' n:ident ';' { Function([Modifier.ABSTRACT], n, [], null) }
+rule TScript.stmt: Class -> c:classDef { Class([], c.0, c.1, c.2) }
+rule TScript.stmt: Class -> 'abstract' c:classDef { Class([Modifier.ABSTRACT], c.0, c.1, c.2) }
+rule TScript.stmt: Class -> e:enumDef { enumClass([], e.0, e.1) }
+rule TScript.stmt: Namespace -> n:namespaceDef { Namespace([], n.0, n.1) }
+rule TScript.stmt: Block -> ';' { Block([]) }
+rule TScript.stmt: VarDefs -> 'var' ds:varDefs ';' { VarDefs(true, ds) }
+rule TScript.stmt: VarDefs -> 'const' ds:constDefs ';' { VarDefs(false, ds) }
+rule TScript.stmt: IfElse -> 'if' c:expr 'then' t:stmt e:('else' stmt)? { IfElse(c, t, e) }
+rule TScript.stmt: Switch -> 'switch' e:expr 'then' '\{' cs:case* '\}' { Switch(e, cs) }
+rule TScript.stmt: While -> 'while' c:expr 'do' b:stmt { While(c, b) }
+rule TScript.stmt: DoWhile -> 'do' b:stmt 'while' c:expr ';' { DoWhile(c, b) }
+rule TScript.stmt: For -> 'for' v:forVar? it:expr 'do' b:stmt { For(it, v, b) }
+rule TScript.stmt: Break -> 'break' ';' { Break() }
+rule TScript.stmt: Continue -> 'continue' ';' { Continue() }
+rule TScript.stmt: Return -> 'return' e:expr? ';' { Return(e ?: Null()) }
+rule TScript.stmt: Block -> b:block { b }
+rule TScript.stmt: Throw -> 'throw' e:expr ';' { Throw(e) }
+rule TScript.stmt: TryCatch -> 'try' t:stmt 'catch' ('var' | 'const') n:ident 'do' c:stmt { TryCatch(t, n, c) }
+rule TScript.stmt: Use -> 'use' e:expr ';' { Use(e, null) }
+rule TScript.stmt: Use -> 'from' e:expr 'use' p:path ';' { Use(p.fold(e) { acc, n -> Member(acc, n) }, p[-1]) }
+rule TScript.stmt: ExprStmt -> e:expr ';' { ExprStmt(e) }
+
+rule TScript.case: Case -> 'case' e:expr 'do' b:stmt { Case(e, b) } | 'default' b:stmt { Case(null, b) }
+rule TScript.forVar: str -> 'var' n:ident 'in' { n } | n:ident 'in' { n }
+
+// a node gets the position of the rule that returns it: every definition has a rule of its own
+rule TScript.varDefs: List<VarDef> -> first:varDef rest:(',' varDef)* { [first] ++ rest }
+rule TScript.varDef: VarDef -> n:ident v:('=' expr)? { VarDef(n, v ?: Null()) }
+rule TScript.constDefs: List<VarDef> -> first:constDef rest:(',' constDef)* { [first] ++ rest }
+rule TScript.constDef: VarDef -> n:ident '=' v:expr { VarDef(n, v) }
+
+rule TScript.fnHead: (str, List<Parameter>) -> 'function' n:ident '\(' ps:params? '\)' { (n, ps ?: []) }
+rule TScript.params: List<Parameter> -> first:param rest:(',' param)* { [first] ++ rest }
+rule TScript.param: Parameter -> 'const'? n:ident d:('=' expr)? { Parameter(n, d) }
+
+rule TScript.classDef: (str, List<str>?, List<Section>) ->
+    'class' n:ident s:(':' path)? '\{' sections:section* '\}' { (n, s, sections) }
+rule TScript.section: Section -> v:visibility ':' ms:member* { Section(v, ms.flatMap { it }) }
+rule TScript.visibility: Modifier ->
+    'public' { Modifier.PUBLIC } | 'protected' { Modifier.PROTECTED } | 'private' { Modifier.PRIVATE }
+rule TScript.member: List<Def> ->
+      'var' fs:fields ';' { fs }
+    | 'static' 'var' fs:staticFields ';' { fs }
+    | 'const' fs:constFields ';' { fs }
+    | 'static' 'const' fs:staticConstFields ';' { fs }
+    | d:memberDef { [d] }
+rule TScript.memberDef: Def
+rule TScript.memberDef: Function -> m:fnPrefix? h:fnHead b:block { Function(m ?: [], h.0, h.1, b) }
+rule TScript.memberDef: Function -> m:fnPrefix? 'native' 'function' n:ident ';' { Function((m ?: []) ++ [Modifier.NATIVE], n, [], null) }
+rule TScript.memberDef: Function -> m:fnPrefix? 'abstract' 'function' n:ident ';' { Function((m ?: []) ++ [Modifier.ABSTRACT], n, [], null) }
+rule TScript.memberDef: Class -> s:'static'? c:classDef { Class(statics(s), c.0, c.1, c.2) }
+rule TScript.memberDef: Class -> s:'static'? e:enumDef { enumClass(statics(s), e.0, e.1) }
+rule TScript.memberDef: Namespace -> n:namespaceDef { Namespace([Modifier.STATIC], n.0, n.1) }
+rule TScript.memberDef: Constructor -> 'constructor' '\(' ps:params? '\)' sa:superCall? b:block { Constructor([], ps ?: [], sa != null, sa ?: [], b) }
+rule TScript.fields: List<Def> -> first:field rest:(',' field)* { [first] ++ rest }
+rule TScript.field: Field -> n:ident v:('=' expr)? { Field([], n, v) }
+rule TScript.staticFields: List<Def> -> first:staticField rest:(',' staticField)* { [first] ++ rest }
+rule TScript.staticField: Field -> n:ident v:('=' expr)? { Field([Modifier.STATIC], n, v) }
+rule TScript.constFields: List<Def> -> first:constField rest:(',' constField)* { [first] ++ rest }
+rule TScript.constField: Field -> n:ident '=' v:expr { Field([Modifier.CONSTANT], n, v) }
+rule TScript.staticConstFields: List<Def> -> first:staticConstField rest:(',' staticConstField)* { [first] ++ rest }
+rule TScript.staticConstField: Field -> n:ident '=' v:expr { Field([Modifier.STATIC, Modifier.CONSTANT], n, v) }
+rule TScript.fnPrefix: List<Modifier> -> 'static' { [Modifier.STATIC] } | 'overridden' { [Modifier.OVERRIDDEN] }
+rule TScript.superCall: List<Argument> -> ':' 'super' '\(' a:args? '\)' { a ?: [] }
+
+// the members of a namespace are public and static
+rule TScript.namespaceDef: (str, List<Def>) -> 'namespace' n:ident '\{' ms:nsMember* '\}' { (n, ms.flatMap { it }) }
+rule TScript.nsMember: List<Def> ->
+      'var' fs:nsFields ';' { fs }
+    | 'const' fs:nsConstFields ';' { fs }
+    | d:nsDef { [d] }
+rule TScript.nsDef: Def
+rule TScript.nsDef: Function -> h:fnHead b:block { Function(nsMods, h.0, h.1, b) }
+rule TScript.nsDef: Function -> 'native' 'function' n:ident ';' { Function(nsMods ++ [Modifier.NATIVE], n, [], null) }
+rule TScript.nsDef: Function -> 'abstract' 'function' n:ident ';' { Function(nsMods ++ [Modifier.ABSTRACT], n, [], null) }
+rule TScript.nsDef: Class -> c:classDef { Class(nsMods, c.0, c.1, c.2) }
+rule TScript.nsDef: Class -> 'abstract' c:classDef { Class(nsMods ++ [Modifier.ABSTRACT], c.0, c.1, c.2) }
+rule TScript.nsDef: Class -> e:enumDef { enumClass(nsMods, e.0, e.1) }
+rule TScript.nsDef: Namespace -> n:namespaceDef { Namespace(nsMods, n.0, n.1) }
+rule TScript.nsFields: List<Def> -> first:nsField rest:(',' nsField)* { [first] ++ rest }
+rule TScript.nsField: Field -> n:ident v:('=' expr)? { Field(nsMods, n, v) }
+rule TScript.nsConstFields: List<Def> -> first:nsConstField rest:(',' nsConstField)* { [first] ++ rest }
+rule TScript.nsConstField: Field -> n:ident '=' v:expr { Field(nsMods ++ [Modifier.CONSTANT], n, v) }
+const nsMods = [Modifier.PUBLIC, Modifier.STATIC]
+
+rule TScript.enumDef: (str, List<str>) -> 'enum' n:ident '\{' items:enumItems? '\}' { (n, items ?: []) }
+rule TScript.enumItems: List<str> -> first:ident rest:(',' ident)* { [first] ++ rest }
+
+fun statics(s: str?): List<Modifier> = if s == null then [] else [Modifier.STATIC]
+
+// enum E { A, B } is the class of Tscript9:
+//   class E { private: var name; constructor(n) { name = n; }
+//             public: static const A = this("A"), B = this("B"); function __str__() { return name; } }
+fun enumClass(modifiers: List<Modifier>, name: str, items: List<str>): Class = Class(modifiers, name, null, [
+    Section(Modifier.PRIVATE, [
+        Field([], "name", null),
+        Constructor([], [Parameter("n", null)], false, [], Block([ExprStmt(Assign(Identifier("name"), Identifier("n")))]))
+    ]),
+    Section(Modifier.PUBLIC,
+        items.map { Field([Modifier.STATIC, Modifier.CONSTANT], it, Call(This(), [Argument(null, String(it))])) as Def }
+        ++ [Function([], "__str__", [], Block([Return(Identifier("name"))]))]
+    )
+])
+
+// precedences of Tscript9: ^ 71, * / // % 70, + - 60, shifts 50, comparisons and typeof 40, == != 30,
+// xor 20, or 19, and 18; ranges and assignments bind least
+rule TScript.expr: Expr
+rule TScript.expr: Expr -> u:unary { u }
+rule TScript.expr: Expr @infixRight(1) -> l:expr op:assignOp r:expr { assignment(op, l, r) }
+rule TScript.expr: Range @infixRight(5) -> l:expr ':' r:expr { Range(l, r) }
+rule TScript.expr: Expr @infixLeft(18) -> l:expr 'and' r:expr { And(l, r) }
+rule TScript.expr: Expr @infixLeft(19) -> l:expr 'or' r:expr { Or(l, r) }
+rule TScript.expr: Expr @infixLeft(20) -> l:expr 'xor' r:expr { Xor(l, r) }
+rule TScript.expr: Expr @infixLeft(30) -> l:expr op:('==' | '!=') r:expr { binary(op, l, r) }
+rule TScript.expr: Expr @infixLeft(40) -> l:expr op:('<=' | '>=' | '<(?![<=])' | '>(?![>=])') r:expr { binary(op, l, r) }
+rule TScript.expr: Expr @infixLeft(40) -> l:expr 'typeof' r:expr { IsTypeOf(l, r) }
+rule TScript.expr: Expr @infixLeft(50) -> l:expr op:('<<(?!=)' | '>>>(?!=)' | '>>(?![>=])') r:expr { binary(op, l, r) }
+rule TScript.expr: Expr @infixLeft(60) -> l:expr op:('\+(?![+=])' | '-(?![-=])') r:expr { binary(op, l, r) }
+rule TScript.expr: Expr @infixLeft(70) -> l:expr op:('\*(?!=)' | '//(?!=)' | '/(?![/=])' | '%(?!=)') r:expr { binary(op, l, r) }
+rule TScript.expr: Expr @infixLeft(71) -> l:expr '\^(?!=)' r:expr { Pow(l, r) }
+rule TScript.assignOp: str ->
+    '=(?!=)' | '\+=' | '-=' | '\*=' | '//=' | '/=' | '%=' | '\^=' | '<<=' | '>>>=' | '>>='
+
+// x op= e is x = x op e, as in Tscript9
+fun assignment(op: str, l: Expr, r: Expr): Expr = if op == "=" then Assign(l, r) else Assign(l, binary(op[0:-1], l, r))
+fun binary(op: str, l: Expr, r: Expr): Expr = match op {
+    "+" -> Add(l, r)
+    "-" -> Sub(l, r)
+    "*" -> Mul(l, r)
+    "/" -> Div(l, r)
+    "//" -> IDiv(l, r)
+    "%" -> Mod(l, r)
+    "^" -> Pow(l, r)
+    "<<" -> Shl(l, r)
+    ">>" -> Shr(l, r)
+    ">>>" -> UShr(l, r)
+    "==" -> Eq(l, r)
+    "!=" -> Ne(l, r)
+    "<" -> Lt(l, r)
+    ">" -> Gt(l, r)
+    "<=" -> Le(l, r)
+    _ -> Ge(l, r)
+}
+
+// the operands of binary operators: literals, names, prefix operators, calls, members and subscriptions
+rule TScript.unary: Expr
+rule TScript.unary: Real -> t:'[0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*' { Real(realText(t)) }
+rule TScript.unary: Expr -> t:'0[xX][0-9A-Fa-f_]+' { number(t[2:], 16) }
+rule TScript.unary: Expr -> t:'0[oO][0-7_]+' { number(t[2:], 8) }
+rule TScript.unary: Expr -> t:'0[bB][01_]+' { number(t[2:], 2) }
+rule TScript.unary: Expr -> t:'[0-9][0-9_]*' { number(t, 10) }
+rule TScript.unary: String -> t:'"([^"\\]|\\.)*"' { String(unescape(t[1:-1])) }
+rule TScript.unary: Null -> 'null' { Null() }
+rule TScript.unary: Bool -> 'true' { Bool(true) } | 'false' { Bool(false) }
+rule TScript.unary: This -> 'this' { This() }
+rule TScript.unary: Super -> 'super' '\.' n:ident { Super(n) }
+rule TScript.unary: Lambda -> 'function' cs:closures? '\(' ps:params? '\)' b:block { Lambda(cs ?: [], ps ?: [], b) }
+rule TScript.unary: Array -> '\[' xs:exprs? '\]' { Array(xs ?: []) }
+rule TScript.unary: Dictionary -> '\{' es:entries? '\}' { Dictionary(es ?: []) }
+rule TScript.unary: Identifier -> n:ident { Identifier(n) }
+rule TScript.unary: Expr -> '\(' e:expr '\)' { e }
+rule TScript.unary: Expr @prefix(90) -> 'not' e:unary { Not(e) }
+rule TScript.unary: Expr @prefix(90) -> '-(?!-)' e:unary { Neg(e) }
+rule TScript.unary: Expr @prefix(90) -> '\+(?!\+)' e:unary { Pos(e) }
+rule TScript.unary: Expr @prefix(90) -> 'typeof' e:unary { GetType(e) }
+rule TScript.unary: Expr @postfix(100) -> e:unary '\(' a:args? '\)' { Call(e, a ?: []) }
+rule TScript.unary: Expr @postfix(100) -> e:unary '\.' n:ident { Member(e, n) }
+rule TScript.unary: Expr @postfix(100) -> e:unary '\[' k:expr '\]' { Subscription(e, k) }
+
+rule TScript.exprs: List<Expr> -> first:expr rest:(',' expr)* { [first] ++ rest }
+// the keys and values of dictionaries are operands, as in Tscript9: {"a": (1 + 2)}
+rule TScript.entries: List<Entry> -> first:entry rest:(',' entry)* { [first] ++ rest }
+rule TScript.entry: Entry -> k:unary ':' v:unary { Entry(k, v) }
+rule TScript.args: List<Argument> -> first:arg rest:(',' arg)* { [first] ++ rest }
+rule TScript.arg: Argument -> n:ident '=(?!=)' v:expr { Argument(n, v) } | v:expr { Argument(null, v) }
+rule TScript.closures: List<Closure> -> '\[' cs:closureList? '\]' { cs ?: [] }
+rule TScript.closureList: List<Closure> -> first:closure rest:(',' closure)* { [first] ++ rest }
+// a closure without a value captures the variable of its name
+rule TScript.closure: Closure -> 'const'? n:ident v:('=' expr)? { Closure(n, v ?: Identifier(n)) }
+
+// an integer literal that does not fit into an Integer is a Real, as in Tscript9
+fun number(digits: str, radix: int): Expr = if value > 2147483647L then Real(value.str()) else Int(value as int)
+    where value = [0:digits.size].fold(0L) { acc, i -> if c == 95 then acc else acc * radix + digit(c) where c = digits.code(i) }
+fun digit(c: int): int = if c <= 57 then c - 48 else if c <= 70 then c - 55 else c - 87
+fun realText(t: str): str = if text.startsWith(".") then "0" + text else text where text = t.replace("_", "")
+// the escapes of Tscript9: \n \t \b \\ \"
+fun unescape(s: str): str =
+    s.replace("\\\\", char(1)).replace("\\n", "\n").replace("\\t", "\t").replace("\\b", char(8)).replace("\\\"", "\"")
+        .replace(char(1), "\\")
+
+// ==== where a node is ===========================================================================
+
+inh root: CompilationUnit = fail("ast has no CompilationUnit root")
+inh CompilationUnit.root {
+    stmts[i] <- this
+    imports[i] <- this
+}
+
+// what kind of code a node is part of; for `this`, `super`, `return` and the members of the own class
+record Ctx {
+    static: bool,          // a static function or static initializer: static members are internal
+    function: bool,        // a function or a lambda
+    constructor: bool,
+    inClass: bool,         // the code of a class: `this` and `super` refer to it
+    namespace: bool        // the code of a namespace, which has no `this`
+}
+inh ctx: Ctx = Ctx(false, false, false, false, false)
+inh Class.ctx { content[i] <- Ctx(false, false, false, true, false) }
+inh Namespace.ctx { content[i] <- Ctx(true, false, false, false, true) }
+inh Field.ctx { value <- Ctx(this.isStatic, false, false, c.inClass, c.namespace) where c = this.ctx }
+syn Function.bodyCtx: Ctx = Ctx(this.isStatic, true, false, !c.function && c.inClass, !c.function && c.namespace) where c = this.ctx
+inh Function.ctx {
+    parameters[i] <- this.bodyCtx
+    body <- this.bodyCtx
+}
+inh Constructor.ctx {
+    parameters[i] <- Ctx(false, false, true, true, false)
+    superArgs[i] <- Ctx(false, false, true, true, false)
+    body <- Ctx(false, false, true, true, false)
+}
+inh Lambda.ctx {
+    parameters[i] <- Ctx(this.ctx.static, true, false, false, this.ctx.namespace)
+    body <- Ctx(this.ctx.static, true, false, false, this.ctx.namespace)
+}
+
+// the type whose members a definition is (null for definitions in code)
+inh memberOf: Def? = null
+inh Class.memberOf { content[i] <- this }
+inh Namespace.memberOf { content[i] <- this }
+inh Function.memberOf {
+    parameters[i] <- null
+    body <- null
+}
+inh Constructor.memberOf {
+    parameters[i] <- null
+    superArgs[i] <- null
+    body <- null
+}
+inh Field.memberOf { value <- null }
+
+// the visibility of the section a member of a class is in
+inh sectionVisibility: Modifier? = null
+inh Section.sectionVisibility { members[i] <- this.visibility }
+inh Namespace.sectionVisibility { content[i] <- null }
+
+// the class whose members `this.x` names (null in lambdas, which have no class)
+inh cls: Def? = null
+inh Class.cls { content[i] <- this }
+inh Namespace.cls { content[i] <- null }
+inh Lambda.cls {
+    parameters[i] <- null
+    body <- null
+}
+
+// the names of the classes and namespaces around a class, for its qualified name ("A.B")
+inh qualifier: str = ""
+inh Class.qualifier { content[i] <- this.qualifier + this.name + "." }
+inh Namespace.qualifier { content[i] <- this.qualifier + this.name + "." }
+inh Lambda.qualifier {
+    parameters[i] <- ""
+    body <- ""
+}
+
+// whether a definition is a direct member of a namespace (a static class there sees the namespace)
+inh inNamespace: bool = false
+inh Namespace.inNamespace { content[i] <- true }
+inh Class.inNamespace { content[i] <- false }
+
+inh isMutable: bool = fail("expected VarDefs node")
+inh VarDefs.isMutable {
+    defs[i] <- this.mutable
+}
+syn VarDef.mutable: bool = this.isMutable
+
+// what `break` and `continue` do: the code that leaves the statements in between (the iterator of a for loop
+// and the value of a switch are on the stack, a try block must be left), then the jump the loop resolves
+record Jumps { breakable: bool, continuable: bool, onBreak: List<Insn>, onContinue: List<Insn> }
+const noJumps = Jumps(false, false, [], [])
+inh jumps: Jumps = noJumps
+inh While.jumps { body <- Jumps(true, true, [], []) }
+inh DoWhile.jumps { body <- Jumps(true, true, [], []) }
+inh For.jumps { body <- Jumps(true, true, [Insn.OP(POP)], []) }
+inh TryCatch.jumps {
+    try <- Jumps(this.jumps.breakable, this.jumps.continuable, [Insn.OP(LEAVE_TRY)] ++ this.jumps.onBreak, [Insn.OP(LEAVE_TRY)] ++ this.jumps.onContinue)
+}
+syn Case.bodyJumps: Jumps = if this.expr == null then Jumps(true, j.continuable, [], j.onContinue)
+    else Jumps(true, j.continuable, [Insn.OP(POP)], [Insn.OP(POP)] ++ j.onContinue) where j = this.jumps
+inh Case.jumps { body <- this.bodyJumps }
+inh Function.jumps { body <- noJumps }
+inh Lambda.jumps { body <- noJumps }
+inh Constructor.jumps { body <- noJumps }
+inh Class.jumps { content[i] <- noJumps }
+inh Namespace.jumps { content[i] <- noJumps }
+
+// the type of `this`
+inh env: Type? = null
+inh Class.env {
+    content[i] <- Type.Complex(this.qualified)
+}
+inh Namespace.env { content[i] <- null }
+inh Lambda.env {
+    parameters[i] <- null
+    body <- null
+}
+
+// ==== definitions ===============================================================================
+
+syn Def.flags: List<Modifier>
+syn Function.flags: List<Modifier> = this.modifiers ++ optional(this.sectionVisibility)
+syn Field.flags: List<Modifier> = this.modifiers ++ optional(this.sectionVisibility)
+syn Class.flags: List<Modifier> = this.modifiers ++ optional(this.sectionVisibility)
+syn Namespace.flags: List<Modifier> = this.modifiers ++ optional(this.sectionVisibility) ++ (if this.memberOf == null then [] else [Modifier.STATIC])
+syn Constructor.flags: List<Modifier> = this.modifiers ++ optional(this.sectionVisibility)
+fun optional(m: Modifier?): List<Modifier> = if m == null then [] else [m]
+
+syn Def.declName: str
+syn Function.declName: str = this.name
+syn Field.declName: str = this.name
+syn Class.declName: str = this.name
+syn Namespace.declName: str = this.name
+syn Constructor.declName: str = "constructor"
+
+syn Def.isStatic: bool = Modifier.STATIC in this.flags
+syn Def.isAbstract: bool = Modifier.ABSTRACT in this.flags
+syn Def.isConstant: bool = Modifier.CONSTANT in this.flags
+syn Def.access: Modifier =
+    if Modifier.PRIVATE in this.flags then Modifier.PRIVATE
+    else if Modifier.PROTECTED in this.flags then Modifier.PROTECTED
+    else Modifier.PUBLIC
+
+// how a member of a type is stored: in the instance, in the type, or not at all (abstract functions)
+enum Place { NONE, INSTANCE, STATIC, ABSTRACT }
+syn Def.place: Place =
+    if this.memberOf == null || (this is Constructor) then Place.NONE
+    else if this.isAbstract then Place.ABSTRACT
+    else if this.isStatic then Place.STATIC
+    else Place.INSTANCE
+// the index of a member among the instance or the static members of its type
+syn Def.address: int = match this.place {
+    Place.INSTANCE -> (this.memberOf!!).instanceMembers.indexOf(this)
+    Place.STATIC -> (this.memberOf!!).staticMembers.indexOf(this)
+    _ -> 0
+}
+
+// helpers to read the enclosing type of a definition
+syn Def.ownerName: str = if this.memberOf == null then "" else this.memberOf.declName
+syn Function.inAbstractClass: bool = this.memberOf != null && (this.memberOf is Class) && this.memberOf.isAbstract
+syn Class.hasSuperArgs: bool = this.constructor != null && this.constructor.callsSuper
+syn Class.superIndex: int = if this.superClass == null then 0 else this.superClass.typeIndex
+syn Class.constructorAccess: Modifier = if this.constructor == null then Modifier.PUBLIC else this.constructor.access
+syn Function.bodyCode: List<Insn> = if this.body == null then [] else this.body.code
+syn Function.regs: int = if this.body == null then 0 else this.body.regs
+syn Def.qualified: str = ""
+syn Class.qualified: str = this.qualifier + this.name
+syn Namespace.qualified: str = this.qualifier + this.name
+
+// the members of a type, and of its instances
+syn Def.members: List<Def> = []
+syn Class.members: List<Def> = this.content.flatMap { it.members }
+syn Namespace.members: List<Def> = this.content
+syn Def.instanceMembers: List<Def> = this.members.filter { it.place == Place.INSTANCE }
+syn Def.staticMembers: List<Def> = this.members.filter { it.place == Place.STATIC }
+syn Def.constructors: List<Constructor> = this.members.filter { (it is Constructor) }.map { (it as Constructor) }
+syn Def.constructor: Constructor? = match this.constructors {
+    first :: _ -> first
+    _ -> null
+}
+
+syn Def.typeIndex: int = this.root.types.indexOf(this)
+
+// the names of a type as its code sees them
+syn Def.memberTable: Map<str, Local> = this.members.fold(empty) { acc, m ->
+    if m.place == Place.NONE then acc else acc ++ {m.declName: Local(m.declType, this.memberSym(m), m.kind, m.access)}
+} where empty: Map<str, Local> = {:}
+fun Def.memberSym(m: Def): Sym =
+    if (this is Namespace) then Sym.NAMESPACE(this.typeIndex)
+    else match m.place {
+        Place.ABSTRACT -> Sym.ABSTRACT
+        Place.STATIC -> Sym.STATIC(m.address)
+        _ -> Sym.INSTANCE(m.address)
+    }
+
+syn Def.kind: Kind = Kind.VARIABLE
+syn Field.kind: Kind = if this.isConstant then Kind.CONSTANT else Kind.VARIABLE
+syn Function.kind: Kind = Kind.FUNCTION
+syn Class.kind: Kind = Kind.CLASS
+syn Namespace.kind: Kind = Kind.CLASS
+
+syn Def.declType: Type = Type.Any
+// as names are resolved: no types of other expressions, which may use the names of this scope
+syn Function.declType: Type = Type.Function(this.parameters.map { Type.Any }, Type.Any)
+syn Class.declType: Type = Type.TypeOf(Type.Complex(this.qualified))
+syn Namespace.declType: Type = Type.TypeOf(Type.Complex(this.qualified))
+
+// the super class: one of this file (by its name, relative to the class or from the top), or one of an import
+syn Class.superPath: List<str> = this.super ?: []
+syn Class.superClass: Class? = if this.super == null then null else match candidates {
+    found :: _ -> found
+    _ -> null
+} where candidates = prefixes(this.qualifier).map { it + this.superPath.join(".") }
+        .filter { it in this.root.typesByName && (this.root.typesByName[it] is Class) }
+        .map { (this.root.typesByName[it] as Class) }
+fun prefixes(qualifier: str): List<str> = if qualifier == "" then [""] else [qualifier] ++ prefixes(parent)
+    where parts = qualifier[0:-1].split("."), parent = if parts.size == 1 then "" else parts[0:-1].join(".") + "."
+syn Class.superImport: int? =
+    if this.super == null || this.superClass != null then null
+    else if this.superPath[0] in this.root.importIndex then this.root.importIndex[this.superPath[0]] else null
+syn Class.ancestors: List<Class> = ancestorsOf(this, [])
+fun ancestorsOf(c: Class, seen: List<Class>): List<Class> =
+    if s == null || s in seen then [] else [s] ++ ancestorsOf(s, seen ++ [s]) where s = c.superClass
+// a super class from another module: names that are not found are looked up at run time
+syn Class.openSuper: bool = this.superImport != null || this.ancestors.any { it.superImport != null }
+syn Class.inheritedTable: Map<str, Local> = this.ancestors.reversed().fold(empty) { acc, c ->
+    c.memberTable.keys().fold(acc) { m, k -> m ++ {k: inherited(c.memberTable[k])} }
+} where empty: Map<str, Local> = {:}
+fun inherited(l: Local): Local = Local(l.type, match l.sym {
+    Sym.ABSTRACT -> Sym.ABSTRACT
+    Sym.STATIC(_) -> Sym.SUPER(true)
+    _ -> Sym.SUPER(false)
+}, l.kind, l.access)
+
+// how a type is loaded: a super class of another module is bound when it is
+syn Def.typeLoad: List<Insn> = [Insn.U2(LOAD_TYPE, this.typeIndex)]
+syn Class.typeLoad: List<Insn> = if this.superImport == null then [Insn.U2(LOAD_TYPE, this.typeIndex)]
+    else [Insn.U1(LOAD_GLOBAL, this.superImport)] ++ this.superPath[1:].map { Insn.NAME(LOAD_EXTERNAL, it) }
+        ++ [Insn.U2(BUILD_TYPE, this.typeIndex)]
+
+// ==== names, scopes and registers ===============================================================
+
+// where a name is and how it is loaded
+enum Sym {
+    GLOBAL(addr: int),          // LOAD_GLOBAL: a member of the module
+    LOCAL(addr: int),           // LOAD_LOCAL: a register of the function
+    TYPE(index: int, addr: int),// LOAD_TYPE: a class declared in a function, stored in a register too
+    CLOSURE(addr: int),         // LOAD_NAME: a member of the lambda
+    INSTANCE(addr: int),        // LOAD_INTERNAL: a member of the object
+    STATIC(addr: int),          // a member of the type: LOAD_INTERNAL in static code, else LOAD_STATIC
+    ABSTRACT,                   // LOAD_ABSTRACT: the implementation of an abstract function
+    SUPER(static: bool),        // a member of a super class: LOAD_SUPER, or LOAD_STATIC
+    NAMESPACE(index: int),      // a member of a namespace: LOAD_TYPE, LOAD_EXTERNAL
+    BUILTIN(index: int),        // LOAD_BUILTIN
+    DYNAMIC                     // LOAD_NAME: looked up at run time, after `use`
+}
+enum Kind { VARIABLE, CONSTANT, FUNCTION, CLASS, IMPORT, BUILTIN }
+record Local { type: Type, sym: Sym, kind: Kind, access: Modifier }
+
+record Scope {
+    vars: Map<str, Local>,        // the visible names
+    inherited: Map<str, Local>,   // the members of the super classes of the class, and the class itself
+    dynamic: bool,                // after `use`: every name is looked up at run time
+    openSuper: bool,              // the class has a super class of another module
+    next: int,                    // the next free register
+    declared: List<str>           // the names declared in this function so far, to find redefinitions
+}
+record Decl { name: str, kind: Kind, type: Type, index: int }
+
+syn Stmt.isDef: bool = false
+syn Function.isDef: bool = true
+syn Class.isDef: bool = true
+syn Namespace.isDef: bool = true
+
+/** The names a statement declares in the scope it is in. */
+syn Stmt.decls: List<Decl> = []
+syn VarDefs.decls: List<Decl> = this.defs.map { Decl(it.name, if this.mutable then Kind.VARIABLE else Kind.CONSTANT, Type.Any, 0) }
+syn Function.decls: List<Decl> = [Decl(this.name, Kind.FUNCTION, this.declType, 0)]
+syn Class.decls: List<Decl> = [Decl(this.name, Kind.CLASS, this.declType, this.typeIndex)]
+syn Namespace.decls: List<Decl> = [Decl(this.name, Kind.CLASS, this.declType, this.typeIndex)]
+
+/** Declares names in registers, from the next free one on. */
+fun Scope.declare(ds: List<Decl>): Scope = Scope(
+    ds.withIndex().fold(this.vars) { acc, d -> acc ++ {d.1.name: Local(d.1.type, sym(d.1, this.next + d.0), d.1.kind, Modifier.PUBLIC)} },
+    this.inherited, this.dynamic, this.openSuper, this.next + ds.size, this.declared ++ ds.map { it.name })
+fun sym(d: Decl, addr: int): Sym = if d.kind == Kind.CLASS then Sym.TYPE(d.index, addr) else Sym.LOCAL(addr)
+fun Scope.variable(name: str): Scope = this.declare([Decl(name, Kind.VARIABLE, Type.Any, 0)])
+fun Scope.withDynamic(dynamic: bool): Scope = Scope(this.vars, this.inherited, dynamic, this.openSuper, this.next, this.declared)
+/** The scope of a function in this one: the registers of this function are not visible there. */
+fun Scope.function(names: Map<str, Local>, params: List<str>): Scope = Scope(
+    this.vars.keys().fold(names) { acc, k -> if isRegister(this.vars[k].sym) || k in names then acc else acc ++ {k: this.vars[k]} },
+    this.inherited, this.dynamic, this.openSuper, params.size, params)
+fun isRegister(s: Sym): bool = match s {
+    Sym.LOCAL(_) -> true
+    Sym.CLOSURE(_) -> true
+    _ -> false
+}
+
+/** What a name means here; null if it means nothing. */
+fun Scope.find(name: str): Local? = if this.dynamic then dynamicLocal else this.findStatic(name)
+fun Scope.findStatic(name: str): Local? =
+    if name in this.vars then this.vars[name]
+    else if name in this.inherited then this.inherited[name]
+    else if name in builtins then Local(builtinType(name), Sym.BUILTIN(builtins.indexOf(name)), Kind.BUILTIN, Modifier.PUBLIC)
+    else if this.openSuper then dynamicLocal
+    else null
+const dynamicLocal = Local(Type.Any, Sym.DYNAMIC, Kind.VARIABLE, Modifier.PUBLIC)
+
+// the builtins of the VM, by their index (com.tscript.runtime.core.Builtins)
+const builtins = ["Type", "Null", "Integer", "Real", "Boolean", "String", "Function", "Range", "Array", "Dictionary",
+    "print", "exit", "alert", "assert", "confirm", "deepcopy", "error", "exists", "listKeys", "localtime", "prompt",
+    "same", "time", "version", "wait", "setEventHandler", "enterEventMode", "quitEventMode"]
+fun builtinType(name: str): Type = match name {
+    "Type" -> Type.TypeOf(Type.Any)
+    "Null" -> Type.TypeOf(Type.Null)
+    "Integer" -> Type.TypeOf(Type.Integer)
+    "Real" -> Type.TypeOf(Type.Real)
+    "Boolean" -> Type.TypeOf(Type.Boolean)
+    "String" -> Type.TypeOf(Type.String)
+    "Function" -> Type.TypeOf(Type.Any)
+    "Range" -> Type.TypeOf(Type.Range)
+    "Array" -> Type.TypeOf(Type.Array(Type.Any))
+    "Dictionary" -> Type.TypeOf(Type.Dictionary(Type.Any, Type.Any))
+    _ -> Type.Function([], Type.Any)
+}
+
+// the module: imports, then the definitions, then the variables of the top level are its global registers
+syn CompilationUnit.globalDecls: List<Decl> =
+    this.imports.map { Decl(it.path[-1], Kind.IMPORT, Type.Any, 0) }
+    ++ this.stmts.filter { it.isDef }.flatMap { it.decls }
+    ++ this.stmts.filter { (it is VarDefs) }.flatMap { it.decls }
+syn CompilationUnit.globalScope: Scope = Scope(
+    this.globalDecls.withIndex().fold(empty) { acc, d -> acc ++ {d.1.name: Local(d.1.type, Sym.GLOBAL(d.0), d.1.kind, Modifier.PUBLIC)} },
+    empty, false, false, 0, this.globalDecls.map { it.name })
+    where empty: Map<str, Local> = {:}
+syn CompilationUnit.importIndex: Map<str, int> = this.imports.withIndex().fold(empty) { acc, i -> acc ++ {i.1.path[-1]: i.0} }
+    where empty: Map<str, int> = {:}
+
+// every type of the file, in the order of the source: their indexes in the type section
+coll CompilationUnit.types: List<Def> = []
+contrib Class -> this.root.types = types ++ [this]
+contrib Namespace -> this.root.types = types ++ [this]
+syn CompilationUnit.typesByName: Map<str, Def> = this.types.fold(empty) { acc, t -> acc ++ {t.qualified: t} }
+    where empty: Map<str, Def> = {:}
+
+inh scope: Scope = Scope({:}, {:}, false, false, 0, [])
+// the top level: definitions do not see a `use` of the statements, which run after them
+inh CompilationUnit.scope {
+    stmts[i] <- this.globalScope.withDynamic(!this.stmts[i].isDef && this.stmts[0:i].any { (it is Use) })
+    imports[i] <- this.globalScope
+}
+// the names of a block are visible in all of it; a `use` makes the names after it dynamic
+syn Block.inner: Scope = this.scope.declare(this.stmts.flatMap { it.decls })
+inh Block.scope {
+    stmts[i] <- this.inner.withDynamic(this.scope.dynamic || this.stmts[0:i].any { (it is Use) })
+}
+inh IfElse.scope {
+    _then <- this.scope.declare(this._then.decls)
+    _else <- this.scope.declare(if this._else == null then [] else this._else.decls)
+}
+inh While.scope { body <- this.scope.declare(this.body.decls) }
+inh DoWhile.scope { body <- this.scope.declare(this.body.decls) }
+syn For.loopScope: Scope = if this.var == null then this.scope else this.scope.variable(this.var)
+inh For.scope {
+    iterable <- this.loopScope
+    body <- this.loopScope.declare(this.body.decls)
+}
+inh Case.scope { body <- this.scope.declare(this.body.decls) }
+inh TryCatch.scope {
+    try <- this.scope.declare(this.try.decls)
+    catch <- this.scope.variable(this.var).declare(this.catch.decls)
+}
+
+// functions: the parameters are the first registers
+syn Function.inner: Scope = this.scope.function(params(this.parameters, 0), this.parameters.map { it.name })
+fun params(ps: List<Parameter>, from: int): Map<str, Local> = ps.withIndex().fold(empty) { acc, p ->
+    acc ++ {p.1.name: Local(Type.Any, Sym.LOCAL(from + p.0), Kind.VARIABLE, Modifier.PUBLIC)}
+} where empty: Map<str, Local> = {:}
+inh Function.scope {
+    parameters[i] <- this.inner
+    body <- this.inner
+}
+syn Constructor.inner: Scope = this.scope.function(params(this.parameters, 0), this.parameters.map { it.name })
+inh Constructor.scope {
+    parameters[i] <- this.inner
+    superArgs[i] <- this.inner
+    body <- this.inner
+}
+// lambdas see the module, their closures (members of the function object) and their parameters
+syn Lambda.inner: Scope = Scope(
+    this.root.globalScope.vars ++ closureNames ++ params(this.parameters, this.closures.size),
+    empty, this.scope.dynamic, false, this.closures.size + this.parameters.size,
+    this.closures.map { it.name } ++ this.parameters.map { it.name })
+    where empty: Map<str, Local> = {:},
+          closureNames = this.closures.withIndex().fold(empty) { acc, c -> acc ++ {c.1.name: Local(Type.Any, Sym.CLOSURE(c.0), Kind.VARIABLE, Modifier.PUBLIC)} }
+inh Lambda.scope {
+    parameters[i] <- this.inner
+    body <- this.inner
+}
+// a class sees its members, the names around it (a static class: the module, or its namespace), and then the
+// members of its super classes
+syn Class.inner: Scope = Scope(
+    outer ++ this.memberTable,
+    {this.name: Local(this.declType, Sym.TYPE(this.typeIndex, 0), Kind.CLASS, Modifier.PUBLIC)} ++ this.inheritedTable,
+    this.scope.dynamic, this.openSuper, 0, this.members.filter { it.place != Place.NONE }.map { it.declName })
+    where outer = if this.isStatic && !this.inNamespace then this.root.globalScope.vars else this.scope.vars
+inh Class.scope { content[i] <- this.inner }
+syn Namespace.inner: Scope = Scope(
+    outer ++ this.memberTable,
+    {this.name: Local(this.declType, Sym.TYPE(this.typeIndex, 0), Kind.CLASS, Modifier.PUBLIC)},
+    this.scope.dynamic, false, 0, this.members.map { it.declName })
+    where outer = if this.isStatic && !this.inNamespace then this.root.globalScope.vars else this.scope.vars
+inh Namespace.scope { content[i] <- this.inner }
+
+// what a name refers to
+syn Identifier.local: Local? = this.scope.find(this.name)
+// what a definition declares: its own name in its scope
+syn VarDef.local: Local? = this.scope.findStatic(this.name)
+syn Function.local: Local? = this.scope.findStatic(this.name)
+syn Class.local: Local? = this.scope.findStatic(this.name)
+syn Namespace.local: Local? = this.scope.findStatic(this.name)
+syn VarDef.redefined: bool = this.scope.declared.count { it == this.name } > 1
+syn Def.redefined: bool = false
+syn Function.redefined: bool = this.scope.declared.count { it == this.name } > 1
+syn Class.redefined: bool = this.scope.declared.count { it == this.name } > 1
+syn Namespace.redefined: bool = this.scope.declared.count { it == this.name } > 1
+syn Field.redefined: bool = this.scope.declared.count { it == this.name } > 1
+syn Parameter.redefined: bool = this.scope.declared.count { it == this.name } > 1
+
+syn Function.isMain: bool = this.name == "__main__" && this.local != null && isGlobal(this.local.sym)
+fun isGlobal(s: Sym): bool = match s {
+    Sym.GLOBAL(_) -> true
+    _ -> false
+}
+
+// the registers the code of a statement uses (the function's count is the largest)
+syn Stmt.regs: int = this.scope.next
+syn Block.regs: int = this.stmts.fold(this.inner.next) { acc, s -> acc.max(s.regs) }
+syn IfElse.regs: int = this._then.regs.max(if this._else == null then 0 else this._else.regs)
+syn While.regs: int = this.body.regs
+syn DoWhile.regs: int = this.body.regs
+syn For.regs: int = this.body.regs.max(this.loopScope.next)
+syn Switch.regs: int = this.cases.fold(this.scope.next) { acc, c -> acc.max(c.body.regs) }
+syn TryCatch.regs: int = this.try.regs.max(this.catch.regs).max(this.scope.next + 1)
+
+// ==== types =====================================================================================
+
+enum Type {
+    Any,
+    Integer,
+    Real,
+    String,
+    Boolean,
+    Null,
+    Range,
+    Array(reflected: Type),
+    Dictionary(key: Type, value: Type),
+    Union(types: Set<Type>),
+    Function(params: List<Type>, ret: Type),
+    TypeOf(reflected: Type),   // a type as a value: Type<T>
+    Complex(name: str)
+}
+fun List<Type>.str(separator: str): str = match this {
+    first :: rest -> if rest.size == 0 then first.str() else "${first.str()}${separator}${rest.str(separator)}"
+    _ -> ""
+}
+fun Type.str(): str = match this {
+    Type.Any -> "Any"
+    Type.Integer -> "Integer"
+    Type.Real -> "Real"
+    Type.String -> "String"
+    Type.Boolean -> "Boolean"
+    Type.Null -> "Null"
+    Type.Range -> "Range"
+    Type.Array(reflected) -> "Array<${reflected}>"
+    Type.Dictionary(key, value) -> "Dictionary<${key}, ${value}>"
+    Type.Union(types) -> types.toList().str(" | ")
+    Type.Function(params, ret) -> "(${params.str(", ")}) -> ${ret}"
+    Type.TypeOf(reflected) -> "Type<${reflected}>"
+    Type.Complex(name) -> name
+}
+op fun Type.plus(other: Type): Type = match (this, other) {
+    (Type.Any, _) -> Type.Any
+    (_, Type.Any) -> Type.Any
+    (Type.Union(t1), Type.Union(t2)) -> Type.Union(t1 ++ t2)
+    (Type.Union(t1), t2) -> Type.Union(t1 ++ {t2})
+    (t1, Type.Union(t2)) -> Type.Union({t1} ++ t2)
+    _ -> if this == other then this else Type.Union({this, other})
+}
+/** The union of types; Any if there are none. */
+fun union(types: List<Type>): Type = match types {
+    first :: rest -> rest.fold(first) { acc, t -> acc + t }
+    _ -> Type.Any
+}
+
+// the types checked are those Tscript9 knows: values of classes and unions are of any type here
+val Type.known: bool = match this {
+    Type.Integer -> true
+    Type.Real -> true
+    Type.String -> true
+    Type.Boolean -> true
+    Type.Null -> true
+    Type.Range -> true
+    Type.Array(_) -> true
+    Type.Dictionary(_, _) -> true
+    _ -> false
+}
+val Type.numeric: bool = this == Type.Integer || this == Type.Real
+
+/** The type of a binary operation (by its opcode), null if it does not apply (the rules of Tscript9). */
+fun binaryType(op: int, l: Type, r: Type): Type? =
+    if op == EQUALS || op == NOT_EQUALS then Type.Boolean
+    else if !l.known || !r.known then Type.Any
+    else if l == Type.String then Type.String
+    else if r == Type.String && op == ADD then Type.String
+    else if op in [ADD, SUB, MUL] && l.numeric && r.numeric then (if l == Type.Integer && r == Type.Integer then Type.Integer else Type.Real)
+    else if op in [DIV, POW] && l.numeric && r.numeric then Type.Real
+    else if op in [IDIV, MOD, SHL, SHR, USHR] && l == Type.Integer && r == Type.Integer then Type.Integer
+    else if op in [AND, OR, XOR] && l == Type.Integer && r == Type.Integer then Type.Integer
+    else if op in [AND, OR, XOR] && l == Type.Boolean && r == Type.Boolean then Type.Boolean
+    else if op in [LT, GT, LEQ, GEQ] && l.numeric && r.numeric then Type.Boolean
+    else null
+fun Type.neg(): Type? = if !this.known || this.numeric then this else null
+fun Type.inv(): Type? = if !this.known || this == Type.Integer || this == Type.Boolean then this else null
+fun Type.callable(): Type? = match this {
+    Type.Function(_, ret) -> ret
+    Type.TypeOf(reflected) -> reflected
+    _ -> if this.known then null else Type.Any
+}
+fun Type.subscriptable(key: Type): Type? = match (this, key) {
+    (Type.String, k) -> if !k.known || k == Type.Integer || k == Type.Range then Type.String else null
+    (Type.Array(reflected), k) -> if !k.known then Type.Any else if k == Type.Integer then reflected else if k == Type.Range then this else null
+    (Type.Range, k) -> if !k.known then Type.Any else if k == Type.Integer then Type.Integer else if k == Type.Range then this else null
+    (Type.Dictionary(_, value), _) -> value
+    _ -> if this.known then null else Type.Any
+}
+val Type.iterable: bool = !this.known || this == Type.String || this == Type.Range || this.subscriptable(Type.Any) != null
+
+syn Expr.type: Type
+syn Int.type: Type = Type.Integer
+syn Real.type: Type = Type.Real
+syn Bool.type: Type = Type.Boolean
+syn String.type: Type = Type.String
+syn Null.type: Type = Type.Null
+syn Identifier.type: Type = this.local?.type ?: Type.Any
+syn This.type: Type = this.env ?: Type.Any
+syn Super.type: Type = Type.Any
+syn Member.type: Type = Type.Any
+syn Subscription.type: Type = this.subscribed.type.subscriptable(this.key.type) ?: Type.Any
+syn Range.type: Type = Type.Range
+syn Neg.type: Type = this.expr.type.neg() ?: Type.Any
+syn Pos.type: Type = this.expr.type.neg() ?: Type.Any
+syn Not.type: Type = this.expr.type.inv() ?: Type.Any
+syn Array.type: Type = Type.Array(union(this.content.map { it.type }))
+syn Dictionary.type: Type = Type.Dictionary(union(this.content.map { it.key.type }), union(this.content.map { it.value.type }))
+syn Call.type: Type = this.called.type.callable() ?: Type.Any
+syn Assign.type: Type = this.value.type
+syn GetType.type: Type = Type.TypeOf(this.expr.type)
+syn IsTypeOf.type: Type = Type.Boolean
+syn Lambda.type: Type = Type.Function(this.parameters.map { it.type }, if returned.size == 0 then Type.Null else union(returned))
+    where returned = this.body.returned
+syn Parameter.type: Type = this.value?.type ?: Type.Any
+syn Function.type: Type = Type.Function(this.parameters.map { it.type },
+    if this.body == null then Type.Any else if returned.size == 0 then Type.Null else union(returned))
+    where returned: List<Type> = if this.body == null then [] else this.body.returned
+
+// binary operators: their opcode, and their type from it
+syn Expr.opcode: int = 0
+syn Add.opcode: int = ADD
+syn Sub.opcode: int = SUB
+syn Mul.opcode: int = MUL
+syn Div.opcode: int = DIV
+syn IDiv.opcode: int = IDIV
+syn Mod.opcode: int = MOD
+syn Pow.opcode: int = POW
+syn Shl.opcode: int = SHL
+syn Shr.opcode: int = SHR
+syn UShr.opcode: int = USHR
+syn And.opcode: int = AND
+syn Or.opcode: int = OR
+syn Xor.opcode: int = XOR
+syn Eq.opcode: int = EQUALS
+syn Ne.opcode: int = NOT_EQUALS
+syn Lt.opcode: int = LT
+syn Gt.opcode: int = GT
+syn Le.opcode: int = LEQ
+syn Ge.opcode: int = GEQ
+syn Add.type: Type = opType(this)
+syn Sub.type: Type = opType(this)
+syn Mul.type: Type = opType(this)
+syn Div.type: Type = opType(this)
+syn IDiv.type: Type = opType(this)
+syn Mod.type: Type = opType(this)
+syn Pow.type: Type = opType(this)
+syn Shl.type: Type = opType(this)
+syn Shr.type: Type = opType(this)
+syn UShr.type: Type = opType(this)
+syn And.type: Type = opType(this)
+syn Or.type: Type = opType(this)
+syn Xor.type: Type = opType(this)
+syn Eq.type: Type = Type.Boolean
+syn Ne.type: Type = Type.Boolean
+syn Lt.type: Type = opType(this)
+syn Gt.type: Type = opType(this)
+syn Le.type: Type = opType(this)
+syn Ge.type: Type = opType(this)
+fun <T: BinOp & Expr> opType(b: T): Type = binaryType(b.opcode, b.lhs.type, b.rhs.type) ?: Type.Any
+fun <T: BinOp & Expr> opProblem(b: T): str? = if binaryType(b.opcode, b.lhs.type, b.rhs.type) != null then null
+    else "can not apply '${opName(b.opcode)}' on ${b.lhs.type} and ${b.rhs.type}"
+fun opName(op: int): str = match op {
+    ADD -> "+"
+    SUB -> "-"
+    MUL -> "*"
+    DIV -> "/"
+    IDIV -> "//"
+    MOD -> "%"
+    POW -> "^"
+    SHL -> "<<"
+    SHR -> ">>"
+    USHR -> ">>>"
+    AND -> "and"
+    OR -> "or"
+    XOR -> "xor"
+    LT -> "<"
+    GT -> ">"
+    LEQ -> "<="
+    _ -> ">="
+}
+
+// the types a block returns, for the types of functions and lambdas
+syn Stmt.returned: List<Type> = []
+syn Block.returned: List<Type> = this.stmts.flatMap { it.returned }
+syn IfElse.returned: List<Type> = this._then.returned ++ (if this._else == null then [] else this._else.returned)
+syn While.returned: List<Type> = this.body.returned
+syn DoWhile.returned: List<Type> = this.body.returned
+syn For.returned: List<Type> = this.body.returned
+syn Switch.returned: List<Type> = this.cases.flatMap { it.body.returned }
+syn TryCatch.returned: List<Type> = this.try.returned ++ this.catch.returned
+syn Return.returned: List<Type> = [this.expr.type]
+
+// ==== diagnostics ===============================================================================
+
+enum Severity { ERROR, WARNING }
+record Diagnostic { severity: Severity, line: int, column: int, message: str }
+
+val Diagnostic.repr: str = "${kind} at ${this.line}:${this.column}: ${this.message}"
+    where kind = match this.severity { Severity.ERROR -> "error"  Severity.WARNING -> "warning" }
+
+fun report(at: Vertex, severity: Severity, message: str): Diagnostic =
+    if span == null then Diagnostic(severity, 0, 0, message) else Diagnostic(severity, span.line, span.column, message)
+    where span = spanOf(at)
+
+fun typeErrorList(expected: List<Type>, got: Type): str = typeError(union(expected), got)
+fun typeError(expected: Type, got: Type): str = "expected ${expected}; got ${got}"
+fun errors(at: Vertex, message: str?): List<Diagnostic> = if message == null then [] else [report(at, Severity.ERROR, message)]
+fun check(at: Vertex, ok: bool, message: str): List<Diagnostic> = if ok then [] else [report(at, Severity.ERROR, message)]
+fun condition(cond: Expr): List<Diagnostic> =
+    check(cond, !cond.type.known || cond.type == Type.Boolean, typeError(Type.Boolean, cond.type))
+
+coll CompilationUnit.diagnostics: List<Diagnostic> = []
+
+// names
+contrib Identifier -> this.root.diagnostics = diagnostics ++ check(this, this.local != null, "can not find '${this.name}'")
+contrib Identifier -> this.root.diagnostics as found = found ++ check(this, !this.instanceInStatic, "can not access '${this.name}' from a static context")
+contrib Identifier -> this.root.diagnostics as found = found ++
+    check(this, this.local == null || !isSuper(this.local.sym) || this.local.access != Modifier.PRIVATE, "'${this.name}' is private")
+contrib VarDef -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib Parameter -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib Function -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib Class -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib Namespace -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib Field -> this.root.diagnostics = diagnostics ++ check(this, !this.redefined, "'${this.name}' already defined")
+contrib For -> this.root.diagnostics = diagnostics ++
+    check(this, this.var == null || !(this.var in this.scope.declared), "'${this.var ?: ""}' already defined")
+contrib TryCatch -> this.root.diagnostics = diagnostics ++ check(this, !(this.var in this.scope.declared), "'${this.var}' already defined")
+contrib Lambda -> this.root.diagnostics = diagnostics ++
+    check(this, this.inner.declared.distinct().size == this.inner.declared.size, "a closure or parameter is defined twice")
+
+// this, super and members
+contrib This -> this.root.diagnostics = diagnostics ++ check(this, this.allowed, "can not use 'this' here")
+syn This.allowed: bool = !this.ctx.namespace && !(this.ctx.function && this.ctx.static) && (this.ctx.function || this.ctx.inClass || this.ctx.constructor)
+contrib Super -> this.root.diagnostics = diagnostics ++ errors(this, this.problem)
+syn Super.problem: str? =
+    if !this.ctx.inClass || this.ctx.namespace then "can not use 'super' out of class"
+    else if this.ctx.static && this.ctx.function then "can not use 'super' from a static context"
+    else if !this.inSubclass then "the class has no super class"
+    else if this.clsOpen || this.accessed in this.clsInherited then null
+    else "no member '${this.accessed}' in the super classes"
+contrib Member -> this.root.diagnostics = diagnostics ++
+    check(this, !(this.owner is This) || !this.hasCls || this.selfMember != null || this.openClass, "no member '${this.member}' in this class")
+
+// types
+contrib Subscription -> this.root.diagnostics = diagnostics ++
+    check(this, this.subscribed.type.subscriptable(this.key.type) != null, "${this.subscribed.type} is not subscriptable by ${this.key.type}")
+contrib Range -> this.root.diagnostics = diagnostics ++ match (this.from.type, this.to.type) {
+    (from, _) if from.known && from != Type.Integer -> [report(this, Severity.ERROR, typeError(Type.Integer, from))]
+    (_, to) if to.known && to != Type.Integer -> [report(this, Severity.ERROR, typeError(Type.Integer, to))]
+    _ -> []
+}
+contrib Neg -> this.root.diagnostics = diagnostics ++ check(this, this.expr.type.neg() != null, typeErrorList([Type.Integer, Type.Real], this.expr.type))
+contrib Pos -> this.root.diagnostics = diagnostics ++ check(this, this.expr.type.neg() != null, typeErrorList([Type.Integer, Type.Real], this.expr.type))
+contrib Not -> this.root.diagnostics = diagnostics ++ check(this, this.expr.type.inv() != null, typeErrorList([Type.Integer, Type.Boolean], this.expr.type))
+contrib Add -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Sub -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Mul -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Div -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib IDiv -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Mod -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Pow -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Shl -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Shr -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib UShr -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib And -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Or -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Xor -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Lt -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Gt -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Le -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Ge -> this.root.diagnostics = diagnostics ++ errors(this, opProblem(this))
+contrib Call -> this.root.diagnostics = diagnostics ++ check(this, this.called.type.callable() != null, "${this.called.type} is not callable")
+contrib IsTypeOf -> this.root.diagnostics = diagnostics ++ match this.checkedType.type {
+    Type.TypeOf(_) -> []
+    _ -> check(this, !this.checkedType.type.known, typeError(Type.TypeOf(Type.Any), this.checkedType.type))
+}
+contrib IfElse -> this.root.diagnostics = diagnostics ++ condition(this.cond)
+contrib While -> this.root.diagnostics = diagnostics ++ condition(this.cond)
+contrib DoWhile -> this.root.diagnostics = diagnostics ++ condition(this.cond)
+contrib For -> this.root.diagnostics as found = found ++ check(this, this.iterable.type.iterable, "${this.iterable.type} is not iterable")
+
+// assignments
+contrib Assign -> this.root.diagnostics = diagnostics ++ errors(this, this.problem)
+syn Assign.problem: str? =
+    if (this.assigned is Identifier) then storeProblem((this.assigned as Identifier).name, (this.assigned as Identifier).target)
+    else if (this.assigned is Member) || (this.assigned is Subscription) || (this.assigned is Super) then null
+    else if (this.assigned is Call) then "can not assign to the result of a call"
+    else "can not assign to this expression"
+fun storeProblem(name: str, l: Local?): str? = if l == null then null else match l.kind {
+    Kind.CONSTANT -> "can not assign to the constant '${name}'"
+    Kind.FUNCTION -> "can not assign to the function '${name}'"
+    Kind.CLASS -> "can not assign to the class '${name}'"
+    Kind.IMPORT -> "can not assign to the import '${name}'"
+    Kind.BUILTIN -> "can not assign to the builtin '${name}'"
+    _ -> null
+}
+
+// control flow
+contrib Break -> this.root.diagnostics = diagnostics ++ check(this, this.jumps.breakable, "can not break out of a loop or switch")
+contrib Continue -> this.root.diagnostics = diagnostics ++ check(this, this.jumps.continuable, "can not continue out of a loop")
+contrib Return -> this.root.diagnostics = diagnostics ++ errors(this,
+    if this.ctx.constructor then "can not return from a constructor"
+    else if !this.ctx.function then "can not return out of a function" else null)
+
+// definitions
+contrib Parameter -> this.root.diagnostics as found = found ++
+    check(this, this.value == null || this.value.constant != null, "the default value of '${this.name}' must be a constant")
+contrib Function -> this.root.diagnostics as found = found ++ errors(this, this.problem)
+syn Function.problem: str? =
+    if this.isAbstract && this.isStatic && this.memberOf != null && !(this.memberOf is Namespace) then "an abstract function can not be static"
+    else if this.isAbstract && Modifier.PRIVATE in this.flags then "an abstract function can not be private"
+    else if this.isAbstract && !this.inAbstractClass then "an abstract function must be defined in an abstract class"
+    else null
+contrib Class -> this.root.diagnostics as found = found
+    ++ check(this, this.super == null || this.superClass != null || this.superImport != null, "can not find class '${this.superPath.join(".")}'")
+    ++ check(this, !(this in this.ancestors), "the inheritance of '${this.name}' is cyclic")
+    ++ check(this, this.constructors.size <= 1, "a class can not have multiple constructors")
+    ++ check(this, this.super != null || !this.hasSuperArgs, "'${this.name}' has no super class")
+contrib CompilationUnit -> this.diagnostics as found = found ++
+    (if this.mainFn != null && this.stmts.any { !it.isDef } then [report(this.mainFn, Severity.WARNING, "the statements of the top level are not run: '__main__' is the main function")] else [])
+
+// limits of the bytecode: registers, global registers and counts are signed bytes in the VM
+contrib CompilationUnit -> this.diagnostics as found = found ++ check(this, this.globalDecls.size <= 128, "a module can not have more than 128 global names (imports, definitions and variables of the top level)")
+contrib CompilationUnit -> this.diagnostics as found = found ++ check(this, this.mainLocals <= 128, "the program needs more than 128 registers")
+contrib Function -> this.root.diagnostics as found = found ++ check(this, this.regs <= 128, "'${this.name}' needs more than 128 registers")
+contrib Lambda -> this.root.diagnostics as found = found ++ check(this, this.closures.size + this.parameters.size <= 128 && this.body.regs <= 128, "the function needs more than 128 registers")
+contrib Constructor -> this.root.diagnostics as found = found ++ check(this, this.body.regs <= 128, "the constructor needs more than 128 registers")
+contrib Array -> this.root.diagnostics = diagnostics ++ check(this, this.content.size <= 127, "an array literal can not have more than 127 elements")
+contrib Dictionary -> this.root.diagnostics = diagnostics ++ check(this, this.content.size <= 127, "a dictionary literal can not have more than 127 entries")
+contrib Call -> this.root.diagnostics as found = found ++ check(this, this.arguments.size <= 127, "a call can not have more than 127 arguments")
+contrib Constructor -> this.root.diagnostics as found = found ++ check(this, this.superArgs.size <= 127, "a call can not have more than 127 arguments")
+
+syn CompilationUnit.errors: List<Diagnostic> = this.diagnostics.filter { it.severity == Severity.ERROR }
+
+// ==== instructions ==============================================================================
+
+// the opcodes: their position in com.tscript.runtime.core.Opcode
+const PUSH_NULL = 0
+const PUSH_INT = 1
+const PUSH_BOOL = 2
+const LOAD_CONST = 3
+const PUSH_THIS = 4
+const LOAD_NATIVE = 5
+const LOAD_VIRTUAL = 6
+const LOAD_BUILTIN = 7
+const SET_OWNER = 8
+const EXTEND = 9
+const LOAD_TYPE = 10
+const BUILD_TYPE = 11
+const POP = 12
+const NEW_LINE = 13
+const LOAD_GLOBAL = 14
+const STORE_GLOBAL = 15
+const LOAD_LOCAL = 16
+const STORE_LOCAL = 17
+const LOAD_EXTERNAL = 18
+const STORE_EXTERNAL = 19
+const LOAD_INTERNAL = 20
+const STORE_INTERNAL = 21
+const LOAD_SUPER = 22
+const STORE_SUPER = 23
+const LOAD_STATIC = 24
+const STORE_STATIC = 25
+const CONTAINER_READ = 26
+const CONTAINER_WRITE = 27
+const LOAD_ABSTRACT = 28
+const ADD = 29
+const SUB = 30
+const MUL = 31
+const DIV = 32
+const IDIV = 33
+const MOD = 34
+const POW = 35
+const AND = 36
+const OR = 37
+const XOR = 38
+const NOT = 39
+const LT = 40
+const GT = 41
+const LEQ = 42
+const GEQ = 43
+const SHL = 44
+const SHR = 45
+const USHR = 46
+const EQUALS = 47
+const NOT_EQUALS = 48
+const NEG = 49
+const POS = 50
+const GET_TYPE = 51
+const MAKE_ARRAY = 52
+const MAKE_DICT = 53
+const MAKE_RANGE = 54
+const GOTO = 55
+const BRANCH_IF_TRUE = 56
+const BRANCH_IF_FALSE = 57
+const GET_ITR = 58
+const BRANCH_ITR = 59
+const ITR_NEXT = 60
+const ENTER_TRY = 61
+const LEAVE_TRY = 62
+const THROW = 63
+const CALL_INPLACE = 64
+const CALL_MAPPED = 65
+const TO_MAP_ARG = 66
+const TO_INP_ARG = 67
+const RETURN = 68
+const CALL_SUPER = 69
+const IMPORT = 70
+const USE = 71
+const USE_MEMBERS = 72
+const LOAD_NAME = 73
+const DUP = 74
+
+enum Insn {
+    OP(op: int),                // no argument
+    U1(op: int, arg: int),      // a 1 byte argument
+    U2(op: int, arg: int),      // a 2 byte argument
+    LINE(line: int),            // NEW_LINE
+    NAME(op: int, name: str),   // a name, by its UTF8 entry in the pool
+    CONST(value: Const),        // LOAD_CONST
+    JUMP(op: int, offset: int), // a jump, relative to the instruction (made absolute when written)
+    BREAK,                      // jumps that the enclosing loop (or switch) resolves
+    CONTINUE
+}
+
+// the constants of the pool
+enum Const {
+    INT(value: int),
+    REAL(text: str),
+    STRING(text: str),
+    BOOL(value: bool),
+    NULL,
+    UTF8(text: str),
+    RANGE(from: Const, to: Const),
+    ARRAY(items: List<Const>),
+    DICT(keys: List<Const>, values: List<Const>)
+}
+
+/** Replaces the `break` and `continue` of a loop by jumps to their targets (relative to the start of `code`). */
+fun resolve(code: List<Insn>, cont: int?, brk: int?): List<Insn> = code.withIndex().map { e -> match e.1 {
+    Insn.BREAK -> if brk == null then e.1 else Insn.JUMP(GOTO, brk - e.0)
+    Insn.CONTINUE -> if cont == null then e.1 else Insn.JUMP(GOTO, cont - e.0)
+    _ -> e.1
+} }
+
+fun lineOf(v: Vertex): List<Insn> = if span == null then [] else [Insn.LINE(span.line)] where span = spanOf(v)
+
+// ==== code generation: statements ===============================================================
+
+syn Stmt.code: List<Insn>
+// the statements after a return, break, continue or throw are not reached
+syn Block.code: List<Insn> = reached(this.stmts).flatMap { it.code }
+fun reached(stmts: List<Stmt>): List<Stmt> = match stmts {
+    first :: rest -> if (first is Return) || (first is Break) || (first is Continue) || (first is Throw) then [first] else [first] ++ reached(rest)
+    _ -> []
+}
+syn ExprStmt.code: List<Insn> = lineOf(this) ++
+    (if (this.expr is Assign) then (this.expr as Assign).storeCode else this.expr.code ++ [Insn.OP(POP)])
+syn VarDefs.code: List<Insn> = this.defs.flatMap { it.code }
+syn VarDef.code: List<Insn> = lineOf(this) ++ this.value.code ++ match this.local?.sym {
+    Sym.GLOBAL(a) -> [Insn.U1(STORE_GLOBAL, a)]
+    Sym.LOCAL(a) -> [Insn.U1(STORE_LOCAL, a)]
+    _ -> [Insn.OP(POP)]
+}
+syn IfElse.code: List<Insn> = lineOf(this) ++ this.cond.code ++
+    (if this._else == null then [Insn.JUMP(BRANCH_IF_FALSE, t.size + 1)] ++ t
+     else [Insn.JUMP(BRANCH_IF_FALSE, t.size + 2)] ++ t ++ [Insn.JUMP(GOTO, e.size + 1)] ++ e)
+    where t = this._then.code, e: List<Insn> = if this._else == null then [] else this._else.code
+// as in Tscript9: if cond then do body while cond
+syn While.code: List<Insn> =
+    lineOf(this) ++ c ++ [Insn.JUMP(BRANCH_IF_FALSE, b.size + c.size + 2)] ++ b ++ c ++ [Insn.JUMP(BRANCH_IF_TRUE, -(b.size + c.size))]
+    where c = this.cond.code, b = resolve(this.body.code, this.body.code.size, this.body.code.size + c.size + 1)
+syn DoWhile.code: List<Insn> = lineOf(this) ++ b ++ c ++ [Insn.JUMP(BRANCH_IF_TRUE, -(b.size + c.size))]
+    where c = this.cond.code, b = resolve(this.body.code, this.body.code.size, this.body.code.size + c.size + 1)
+// the iterator stays on the stack while the loop runs
+syn For.code: List<Insn> =
+    lineOf(this) ++ this.iterable.code ++ [Insn.OP(GET_ITR), Insn.JUMP(BRANCH_ITR, b.size + 4), Insn.OP(ITR_NEXT)]
+    ++ [if this.var == null then Insn.OP(POP) else Insn.U1(STORE_LOCAL, this.scope.next)]
+    ++ b ++ [Insn.JUMP(GOTO, -(b.size + 3))]
+    where b = resolve(this.body.code, -3, this.body.code.size + 1)
+// every case whose value equals the value runs; then the default, unless a case breaks
+syn Switch.code: List<Insn> =
+    if tests.size == 0 then resolve(defaults, null, defaults.size)
+    else lineOf(this) ++ this.expr.code ++ resolve(region, null, region.size)
+    where tests = this.cases.flatMap { it.test },
+          defaults = this.cases.flatMap { it.fallback },
+          region = tests ++ [Insn.OP(POP)] ++ defaults
+syn Case.test: List<Insn> = if this.expr == null then []
+    else [Insn.OP(DUP)] ++ this.expr.code ++ [Insn.OP(EQUALS), Insn.JUMP(BRANCH_IF_FALSE, b.size + 1)] ++ b
+    where b = this.body.code
+syn Case.fallback: List<Insn> = if this.expr == null then this.body.code else []
+// the VM jumps to the handler with the error on the stack
+syn TryCatch.code: List<Insn> =
+    lineOf(this) ++ [Insn.JUMP(ENTER_TRY, t.size + 3)] ++ t
+    ++ [Insn.OP(LEAVE_TRY), Insn.JUMP(GOTO, c.size + 2), Insn.U1(STORE_LOCAL, this.scope.next)] ++ c
+    where t = this.try.code, c = this.catch.code
+syn Break.code: List<Insn> = lineOf(this) ++ this.jumps.onBreak ++ [Insn.BREAK]
+syn Continue.code: List<Insn> = lineOf(this) ++ this.jumps.onContinue ++ [Insn.CONTINUE]
+syn Return.code: List<Insn> = lineOf(this) ++ this.expr.code ++ [Insn.OP(RETURN)]
+syn Throw.code: List<Insn> = lineOf(this) ++ this.expr.code ++ [Insn.OP(THROW)]
+syn Use.code: List<Insn> = lineOf(this) ++ this.expr.code ++ [if this.name == null then Insn.OP(USE_MEMBERS) else Insn.NAME(USE, this.name)]
+// definitions in code are stored in their register; those of the top level are loaded before the program runs
+syn Function.code: List<Insn> = match this.local?.sym {
+    Sym.LOCAL(a) -> lineOf(this) ++ this.load ++ [Insn.U1(STORE_LOCAL, a)]
+    _ -> []
+}
+syn Class.code: List<Insn> = match this.local?.sym {
+    Sym.TYPE(_, a) -> lineOf(this) ++ this.typeLoad ++ [Insn.U1(STORE_LOCAL, a)]
+    _ -> []
+}
+syn Namespace.code: List<Insn> = match this.local?.sym {
+    Sym.TYPE(_, a) -> lineOf(this) ++ this.typeLoad ++ [Insn.U1(STORE_LOCAL, a)]
+    _ -> []
+}
+
+syn Function.load: List<Insn> =
+    if Modifier.NATIVE in this.flags then [Insn.NAME(LOAD_NATIVE, this.name)] else [Insn.U2(LOAD_VIRTUAL, this.index)]
+
+// the definitions of the top level, stored in the module before the program runs
+syn Stmt.preload: List<Insn> = []
+syn Function.preload: List<Insn> = match this.local?.sym {
+    Sym.GLOBAL(a) -> if this.isMain || this.isAbstract then [] else this.load ++ [Insn.U1(STORE_GLOBAL, a)]
+    _ -> []
+}
+syn Class.preload: List<Insn> = match this.local?.sym {
+    Sym.GLOBAL(a) -> this.typeLoad ++ [Insn.U1(STORE_GLOBAL, a)]
+    _ -> []
+}
+syn Namespace.preload: List<Insn> = match this.local?.sym {
+    Sym.GLOBAL(a) -> this.typeLoad ++ [Insn.U1(STORE_GLOBAL, a)]
+    _ -> []
+}
+syn Import.code: List<Insn> =
+    lineOf(this) ++ [Insn.NAME(IMPORT, this.path[0])] ++ this.path[1:].map { Insn.NAME(LOAD_EXTERNAL, it) }
+    ++ [Insn.U1(STORE_GLOBAL, this.root.imports.indexOf(this))]
+
+// ==== code generation: expressions ==============================================================
+
+syn Expr.code: List<Insn>
+syn Int.code: List<Insn> = [if this.value >= -128 && this.value <= 127 then Insn.U1(PUSH_INT, this.value) else Insn.CONST(Const.INT(this.value))]
+syn Real.code: List<Insn> = [Insn.CONST(Const.REAL(this.value))]
+syn Bool.code: List<Insn> = [Insn.U1(PUSH_BOOL, if this.value then 1 else 0)]
+syn String.code: List<Insn> = [Insn.CONST(Const.STRING(this.value))]
+syn Null.code: List<Insn> = [Insn.OP(PUSH_NULL)]
+syn This.code: List<Insn> = [Insn.OP(PUSH_THIS)]
+syn Super.code: List<Insn> = [Insn.NAME(LOAD_SUPER, this.accessed)]
+syn Identifier.code: List<Insn> = load(this.local ?: dynamicLocal, this.name, this.ctx.static)
+// `this.x` of a member of the class is internal
+syn Member.code: List<Insn> = if this.selfMember != null then load(this.selfMember, this.member, this.ctx.static)
+    else this.owner.code ++ [Insn.NAME(LOAD_EXTERNAL, this.member)]
+// the class `this` is in: its members, those of its super classes, and whether one of them is of another module
+syn Expr.hasCls: bool = false
+syn Expr.clsTable: Map<str, Local> = {:}
+syn Expr.clsInherited: Map<str, Local> = {:}
+syn Expr.clsOpen: bool = false
+syn Expr.inSubclass: bool = false
+syn Member.hasCls: bool = this.cls != null
+syn Member.clsTable: Map<str, Local> = if this.cls == null then {:} else this.cls.memberTable
+syn Member.clsInherited: Map<str, Local> = classInherited(this.cls)
+syn Member.clsOpen: bool = classOpen(this.cls)
+syn Super.clsInherited: Map<str, Local> = classInherited(this.cls)
+syn Super.clsOpen: bool = classOpen(this.cls)
+syn Super.inSubclass: bool = this.cls != null && (this.cls is Class) && (this.cls as Class).super != null
+fun classInherited(c: Def?): Map<str, Local> = if c == null || !(c is Class) then empty else (c as Class).inheritedTable
+    where empty: Map<str, Local> = {:}
+fun classOpen(c: Def?): bool = c != null && (c is Class) && (c as Class).openSuper
+syn Member.selfMember: Local? = if !(this.owner is This) || !this.hasCls then null
+    else if this.member in this.clsTable then this.clsTable[this.member]
+    else if this.member in this.clsInherited then this.clsInherited[this.member]
+    else null
+syn Member.openClass: bool = this.clsOpen
+syn Subscription.code: List<Insn> = this.key.code ++ this.subscribed.code ++ [Insn.OP(CONTAINER_READ)]
+syn Range.code: List<Insn> = this.from.code ++ this.to.code ++ [Insn.OP(MAKE_RANGE)]
+syn Neg.code: List<Insn> = this.expr.code ++ [Insn.OP(NEG)]
+syn Pos.code: List<Insn> = this.expr.code ++ [Insn.OP(POS)]
+syn Not.code: List<Insn> = this.expr.code ++ [Insn.OP(NOT)]
+syn GetType.code: List<Insn> = this.expr.code ++ [Insn.OP(GET_TYPE)]
+syn Array.code: List<Insn> = this.content.reversed().flatMap { it.code } ++ [Insn.U1(MAKE_ARRAY, this.content.size)]
+syn Dictionary.code: List<Insn> = this.content.reversed().flatMap { it.key.code ++ it.value.code } ++ [Insn.U1(MAKE_DICT, this.content.size)]
+syn Call.code: List<Insn> = argsCode(this.arguments) ++ this.called.code
+    ++ [Insn.U1(if mapped(this.arguments) then CALL_MAPPED else CALL_INPLACE, this.arguments.size)]
+syn Assign.code: List<Insn> = this.store(true)
+syn Assign.storeCode: List<Insn> = this.store(false)
+// a type that is not known to be one is checked at run time, as Tscript9 does
+syn IsTypeOf.code: List<Insn> = this.expr.code ++ [Insn.OP(GET_TYPE)] ++ this.checkedType.code
+    ++ (if this.knownType then [] else [Insn.OP(DUP), Insn.OP(GET_TYPE), Insn.U2(LOAD_BUILTIN, 0), Insn.OP(EQUALS),
+        Insn.JUMP(BRANCH_IF_TRUE, 3), Insn.CONST(Const.STRING("can not check type because the checked type is not a Type<Type>")), Insn.OP(THROW)])
+    ++ [Insn.OP(EQUALS)]
+syn IsTypeOf.knownType: bool = (this.checkedType is Identifier) && match (this.checkedType as Identifier).local?.sym {
+    Sym.TYPE(_, _) -> true
+    Sym.BUILTIN(i) -> i < 10
+    _ -> (this.checkedType as Identifier).local?.kind == Kind.CLASS
+}
+// the function object is its own owner; the closures are members of it
+syn Lambda.code: List<Insn> = [Insn.U2(LOAD_VIRTUAL, this.index), Insn.OP(DUP), Insn.OP(SET_OWNER)]
+    ++ this.closures.flatMap { [Insn.OP(DUP)] ++ it.value.code ++ [Insn.NAME(EXTEND, it.name)] }
+syn Add.code: List<Insn> = binaryCode(this)
+syn Sub.code: List<Insn> = binaryCode(this)
+syn Mul.code: List<Insn> = binaryCode(this)
+syn Div.code: List<Insn> = binaryCode(this)
+syn IDiv.code: List<Insn> = binaryCode(this)
+syn Mod.code: List<Insn> = binaryCode(this)
+syn Pow.code: List<Insn> = binaryCode(this)
+syn Shl.code: List<Insn> = binaryCode(this)
+syn Shr.code: List<Insn> = binaryCode(this)
+syn UShr.code: List<Insn> = binaryCode(this)
+syn And.code: List<Insn> = binaryCode(this)
+syn Or.code: List<Insn> = binaryCode(this)
+syn Xor.code: List<Insn> = binaryCode(this)
+syn Eq.code: List<Insn> = binaryCode(this)
+syn Ne.code: List<Insn> = binaryCode(this)
+syn Lt.code: List<Insn> = binaryCode(this)
+syn Gt.code: List<Insn> = binaryCode(this)
+syn Le.code: List<Insn> = binaryCode(this)
+syn Ge.code: List<Insn> = binaryCode(this)
+fun <T: BinOp & Expr> binaryCode(b: T): List<Insn> = b.lhs.code ++ b.rhs.code ++ [Insn.OP(b.opcode)]
+
+/** The arguments of a call, the last one first; by name, if one of them is. */
+fun argsCode(args: List<Argument>): List<Insn> = args.reversed().flatMap { a -> a.value.code ++
+    (if !mapped(args) then [] else if a.name == null then [Insn.OP(TO_INP_ARG)] else [Insn.NAME(TO_MAP_ARG, a.name)]) }
+fun mapped(args: List<Argument>): bool = args.any { it.name != null }
+
+/** Loads what a name refers to. */
+fun load(l: Local, name: str, static: bool): List<Insn> = match l.sym {
+    Sym.GLOBAL(a) -> [Insn.U1(LOAD_GLOBAL, a)]
+    Sym.LOCAL(a) -> [Insn.U1(LOAD_LOCAL, a)]
+    Sym.TYPE(index, _) -> [Insn.U2(LOAD_TYPE, index)]
+    Sym.CLOSURE(_) -> [Insn.NAME(LOAD_NAME, name)]
+    Sym.INSTANCE(a) -> [Insn.U2(LOAD_INTERNAL, a)]
+    Sym.STATIC(a) -> if static then [Insn.U2(LOAD_INTERNAL, a)] else [Insn.NAME(LOAD_STATIC, name)]
+    Sym.ABSTRACT -> [Insn.NAME(LOAD_ABSTRACT, name)]
+    Sym.SUPER(s) -> [Insn.NAME(if s then LOAD_STATIC else LOAD_SUPER, name)]
+    Sym.NAMESPACE(index) -> [Insn.U2(LOAD_TYPE, index), Insn.NAME(LOAD_EXTERNAL, name)]
+    Sym.BUILTIN(index) -> [Insn.U2(LOAD_BUILTIN, index)]
+    Sym.DYNAMIC -> [Insn.NAME(LOAD_NAME, name)]
+}
+/** Stores the value on the stack where a name refers to (after it was resolved statically). */
+fun storeTo(l: Local, name: str, static: bool): List<Insn> = match l.sym {
+    Sym.GLOBAL(a) -> [Insn.U1(STORE_GLOBAL, a)]
+    Sym.LOCAL(a) -> [Insn.U1(STORE_LOCAL, a)]
+    Sym.CLOSURE(a) -> [Insn.U1(STORE_LOCAL, a)]
+    Sym.INSTANCE(a) -> [Insn.U2(STORE_INTERNAL, a)]
+    Sym.STATIC(a) -> if static then [Insn.U2(STORE_INTERNAL, a)] else [Insn.NAME(STORE_STATIC, name)]
+    Sym.SUPER(s) -> [Insn.NAME(if s then STORE_STATIC else STORE_SUPER, name)]
+    Sym.NAMESPACE(index) -> [Insn.U2(LOAD_TYPE, index), Insn.NAME(STORE_EXTERNAL, name)]
+    _ -> [Insn.OP(POP)]
+}
+
+// what an assigned name refers to: assignments are resolved statically, also after `use`
+syn Identifier.target: Local? = this.scope.findStatic(this.name)
+syn Identifier.instanceInStatic: bool = this.ctx.static && this.local != null && match this.local.sym {
+    Sym.INSTANCE(_) -> true
+    Sym.SUPER(s) -> !s
+    _ -> false
+}
+fun isSuper(s: Sym): bool = match s {
+    Sym.SUPER(_) -> true
+    _ -> false
+}
+
+/** The code of an assignment; `keep` leaves the value on the stack, as the value of the expression. */
+fun Assign.store(keep: bool): List<Insn> = this.value.code ++ dup ++ (
+    if (this.assigned is Identifier) then storeTo(t.target ?: dynamicLocal, t.name, this.ctx.static) where t = this.assigned as Identifier
+    else if (this.assigned is Member) then (
+        if m.selfMember != null then storeTo(m.selfMember, m.member, this.ctx.static)
+        else m.owner.code ++ [Insn.NAME(STORE_EXTERNAL, m.member)] where m = this.assigned as Member)
+    else if (this.assigned is Subscription) then s.key.code ++ s.subscribed.code ++ [Insn.OP(CONTAINER_WRITE)] where s = this.assigned as Subscription
+    else if (this.assigned is Super) then [Insn.NAME(STORE_SUPER, (this.assigned as Super).accessed)]
+    else [Insn.OP(POP)])
+    where dup: List<Insn> = if keep then [Insn.OP(DUP)] else []
+
+// default values of parameters are constants of the pool
+syn Expr.constant: Const? = null
+syn Int.constant: Const? = Const.INT(this.value)
+syn Real.constant: Const? = Const.REAL(this.value)
+syn String.constant: Const? = Const.STRING(this.value)
+syn Bool.constant: Const? = Const.BOOL(this.value)
+syn Null.constant: Const? = Const.NULL
+syn Neg.constant: Const? = if (this.expr is Int) then Const.INT(-(this.expr as Int).value)
+    else if (this.expr is Real) then Const.REAL("-" + (this.expr as Real).value) else null
+syn Range.constant: Const? = if this.from.constant == null || this.to.constant == null then null
+    else Const.RANGE(this.from.constant, this.to.constant)
+syn Array.constant: Const? = if this.content.all { it.constant != null } then Const.ARRAY(this.content.map { it.constant ?: Const.NULL }) else null
+syn Dictionary.constant: Const? = if this.content.all { it.key.constant != null && it.value.constant != null }
+    then Const.DICT(this.content.map { it.key.constant ?: Const.NULL }, this.content.map { it.value.constant ?: Const.NULL }) else null
+syn Parameter.default: Const? = if this.value == null then null else this.value.constant
+
+// ==== functions and types =======================================================================
+
+/** A function of the bytecode: its parameters are on the stack when it starts. */
+record Unit { index: int, name: str, params: List<(str, Const?)>, locals: int, code: List<Insn> }
+
+// every function of the file with code, in the order of the source; the main function is the first one, the
+// constructors and static initializers of the types follow them
+coll CompilationUnit.functions: List<Vertex> = []
+contrib Function -> this.root.functions = functions ++ (if this.body == null || this.isMain then [] else [this])
+contrib Lambda -> this.root.functions = functions ++ [this]
+coll CompilationUnit.lambdas: List<Lambda> = []
+contrib Lambda -> this.root.lambdas = lambdas ++ [this]
+syn CompilationUnit.staticTypes: List<Def> = this.types.filter { it.staticMembers.size > 0 }
+
+syn Function.index: int = 1 + this.root.functions.indexOf(this)
+syn Lambda.index: int = 1 + this.root.functions.indexOf(this)
+syn Def.constructorIndex: int = 1 + this.root.functions.size + this.typeIndex
+syn Def.staticIndex: int = 1 + this.root.functions.size + this.root.types.size + this.root.staticTypes.indexOf(this)
+
+fun prologue(at: Vertex, from: int, count: int): List<Insn> = lineOf(at) ++ [from:from + count].map { Insn.U1(STORE_LOCAL, it) }
+const returnNull = [Insn.OP(PUSH_NULL), Insn.OP(RETURN)]
+
+syn Vertex.unit: Unit? = null
+// a member function is named after its type: Point.move
+syn Function.unit: Unit? = if this.body == null || this.isMain then null else Unit(this.index,
+    if this.memberOf == null then this.name else this.ownerName + "." + this.name,
+    this.parameters.map { (it.name, it.default) },
+    this.parameters.size.max(this.body.regs),
+    prologue(this, 0, this.parameters.size) ++ this.body.code ++ returnNull)
+// the closures are the first registers, but are not stored there
+syn Lambda.unit: Unit? = Unit(this.index, "Lambda@${this.root.lambdas.indexOf(this)}",
+    this.parameters.map { (it.name, it.default) },
+    (this.closures.size + this.parameters.size).max(this.body.regs),
+    prologue(this, this.closures.size, this.parameters.size) ++ this.body.code ++ returnNull)
+
+syn CompilationUnit.mainFn: Function? = this.stmts.fold(none) { acc, s -> acc ?: s.mainFunction } where none: Function? = null
+syn Stmt.mainFunction: Function? = null
+syn Function.mainFunction: Function? = if this.isMain then this else null
+// imports, then the definitions of the top level, then the program (or the body of `__main__`)
+syn CompilationUnit.mainLocals: int = if this.mainFn == null then this.stmts.fold(0) { acc, s -> acc.max(s.regs) } else this.mainFn.regs
+syn CompilationUnit.main: Unit = Unit(0, "__main__", [], this.mainLocals,
+    this.imports.flatMap { it.code } ++ this.stmts.flatMap { it.preload }
+    ++ (if this.mainFn == null then this.stmts.flatMap { it.code } else this.mainFn.bodyCode) ++ returnNull)
+
+// how a member is put into its object (in the constructor) or into its type (in the static initializer)
+syn Def.install: List<Insn> = []
+syn Function.install: List<Insn> = if this.isAbstract then []
+    else [Insn.OP(PUSH_THIS)] ++ this.load ++ [Insn.OP(SET_OWNER), Insn.U2(STORE_INTERNAL, this.address)]
+syn Class.install: List<Insn> = this.typeLoad ++ [Insn.U2(STORE_INTERNAL, this.address)]
+syn Namespace.install: List<Insn> = this.typeLoad ++ [Insn.U2(STORE_INTERNAL, this.address)]
+syn Field.install: List<Insn> = lineOf(this) ++ (if this.value == null then [Insn.OP(PUSH_NULL)] else this.value.code)
+    ++ [Insn.U2(STORE_INTERNAL, this.address)]
+
+// the constructor: the methods, the constructor of the super class, the fields, then its own code
+syn Def.constructorUnit: Unit? = null
+syn Class.constructorUnit: Unit? = Unit(this.constructorIndex, this.name + "@constructor",
+    params.map { (it.name, it.default) },
+    if c == null then 0 else params.size.max(c.body.regs),
+    prologue(c ?: this, 0, params.size)
+    ++ this.instanceMembers.filter { !(it is Field) }.flatMap { it.install }
+    ++ (if this.super == null then [] else if c == null || !c.callsSuper then [Insn.U1(CALL_SUPER, 0)]
+        else argsCode(c.superArgs) ++ [Insn.U1(CALL_SUPER, c.superArgs.size)])
+    ++ this.instanceMembers.filter { (it is Field) }.flatMap { it.install }
+    ++ (if c == null then [] else c.body.code)
+    ++ [Insn.OP(PUSH_THIS), Insn.OP(RETURN)])
+    where c = this.constructor, params: List<Parameter> = if c == null then [] else c.parameters
+syn Namespace.constructorUnit: Unit? = Unit(this.constructorIndex, this.name + "@constructor", [], 0, [Insn.OP(PUSH_THIS), Insn.OP(RETURN)])
+
+syn Def.staticBlock: Unit? = if this.staticMembers.size == 0 then null else Unit(this.staticIndex, this.declName + "@static", [], 0,
+    lineOf(this) ++ this.staticMembers.flatMap { it.install } ++ returnNull)
+
+// ==== bytes =====================================================================================
+
+fun u2(v: int): List<int> = [v >> 8 & 255, v & 255]
+fun u4(v: int): List<int> = [v >>> 24, v >> 16 & 255, v >> 8 & 255, v & 255]
+fun u8(v: long): List<int> = [0:8].map { ((v >>> (56 - 8 * it)) & 255L) as int }
+fun cstr(s: str): List<int> = s.utf8() ++ [0]
+
+/** The bits of the double a literal of a Real denotes (implemented by the program around the compiler). */
+ext fun str.realBits(): long
+
+/** The constants a constant refers to, before it. */
+fun Const.all(): List<Const> = match this {
+    Const.RANGE(from, to) -> from.all() ++ to.all() ++ [this]
+    Const.ARRAY(items) -> items.flatMap { it.all() } ++ [this]
+    Const.DICT(keys, values) -> keys.flatMap { it.all() } ++ values.flatMap { it.all() } ++ [this]
+    _ -> [this]
+}
+fun Insn.constants(): List<Const> = match this {
+    Insn.NAME(_, name) -> [Const.UTF8(name)]
+    Insn.CONST(value) -> value.all()
+    _ -> []
+}
+fun Const.entry(pool: Map<Const, int>): List<int> = match this {
+    Const.INT(value) -> [0] ++ u4(value)
+    Const.REAL(text) -> [1] ++ u8(text.realBits())
+    Const.STRING(text) -> [2] ++ cstr(text)
+    Const.BOOL(value) -> [3, if value then 1 else 0]
+    Const.NULL -> [4]
+    Const.RANGE(from, to) -> [5] ++ u2(pool[from]) ++ u2(pool[to])
+    Const.ARRAY(items) -> [6, items.size] ++ items.flatMap { u2(pool[it]) }
+    Const.DICT(keys, values) -> [7, keys.size] ++ keys.zip(values).flatMap { u2(pool[it.0]) ++ u2(pool[it.1]) }
+    Const.UTF8(text) -> [11] ++ cstr(text)
+}
+
+/** An instruction at a position; jumps are written with absolute addresses. */
+fun Insn.bytes(at: int, pool: Map<Const, int>): List<int> = match this {
+    Insn.OP(op) -> [op]
+    Insn.U1(op, arg) -> [op, arg & 255]
+    Insn.U2(op, arg) -> [op] ++ u2(arg)
+    Insn.LINE(line) -> [NEW_LINE] ++ u4(line)
+    Insn.NAME(op, name) -> [op] ++ u2(pool[Const.UTF8(name)])
+    Insn.CONST(value) -> [LOAD_CONST] ++ u2(pool[value])
+    Insn.JUMP(op, offset) -> [op] ++ u2(at + offset)
+    _ -> [GOTO] ++ u2(at)
+}
+
+fun Unit.bytes(pool: Map<Const, int>): List<int> =
+    u2(this.index) ++ cstr(this.name)
+    ++ u2(this.params.size) ++ this.params.flatMap { p -> cstr(p.0) ++ (if p.1 == null then [0] else [1] ++ u2(pool[p.1 ?: Const.NULL])) }
+    ++ u2(maxStack(this.code, this.params.size)) ++ u2(this.locals)
+    ++ u4(this.code.size) ++ this.code.withIndex().flatMap { it.1.bytes(it.0, pool) }
+
+// ---- the size of the operand stack ----
+
+/** How an instruction changes the depth of the stack (when it does not jump). */
+fun Insn.delta(): int = match this {
+    Insn.OP(op) -> opDelta(op)
+    Insn.U1(op, n) -> if op == MAKE_ARRAY then 1 - n else if op == MAKE_DICT then 1 - 2 * n
+        else if op == CALL_INPLACE || op == CALL_MAPPED || op == CALL_SUPER then -n else opDelta(op)
+    Insn.U2(op, _) -> opDelta(op)
+    Insn.NAME(op, _) -> opDelta(op)
+    Insn.CONST(_) -> 1
+    Insn.JUMP(op, _) -> opDelta(op)
+    _ -> 0
+}
+const pushes = [PUSH_NULL, PUSH_INT, PUSH_BOOL, LOAD_CONST, PUSH_THIS, LOAD_NATIVE, LOAD_VIRTUAL, LOAD_BUILTIN, LOAD_TYPE,
+    LOAD_GLOBAL, LOAD_LOCAL, LOAD_INTERNAL, LOAD_SUPER, LOAD_STATIC, LOAD_ABSTRACT, ITR_NEXT, IMPORT, LOAD_NAME, DUP]
+const pops = [SET_OWNER, POP, STORE_GLOBAL, STORE_LOCAL, STORE_INTERNAL, STORE_SUPER, STORE_STATIC, CONTAINER_READ,
+    ADD, SUB, MUL, DIV, IDIV, MOD, POW, AND, OR, XOR, LT, GT, LEQ, GEQ, SHL, SHR, USHR, EQUALS, NOT_EQUALS,
+    MAKE_RANGE, BRANCH_IF_TRUE, BRANCH_IF_FALSE, THROW, RETURN, USE, USE_MEMBERS]
+fun opDelta(op: int): int =
+    if op in pushes then 1 else if op in pops then -1 else if op == EXTEND || op == STORE_EXTERNAL then -2
+    else if op == CONTAINER_WRITE then -3 else 0
+
+// the depth before every instruction: that after the one before it, or that of the jumps to it
+record Flow { depth: int, top: int, live: bool, at: Map<int, int> }
+fun maxStack(code: List<Insn>, args: int): int = code.withIndex().fold(Flow(args, args, true, empty)) { f, e -> f.step(e.0, e.1) }.top
+    where empty: Map<int, int> = {:}
+fun Flow.step(i: int, insn: Insn): Flow = Flow(after, this.top.max(before).max(after), live, at)
+    where before = if i in this.at then (if this.live then this.depth.max(this.at[i]) else this.at[i]) else this.depth,
+          after = before + insn.delta(),
+          live = match insn {
+              Insn.JUMP(op, _) -> op != GOTO
+              Insn.OP(op) -> op != RETURN && op != THROW
+              Insn.BREAK -> false
+              Insn.CONTINUE -> false
+              _ -> true
+          },
+          at = match insn {
+              Insn.JUMP(op, offset) -> if offset <= 0 then this.at else this.at ++ {i + offset: target.max(if i + offset in this.at then this.at[i + offset] else 0)}
+                  where target = if op == BRANCH_ITR then before - 1 else if op == ENTER_TRY then before + 1 else after
+              _ -> this.at
+          }
+
+// ---- the type section ----
+
+fun memberBytes(members: List<Def>): List<int> = u2(members.size) ++ members.flatMap { m ->
+    cstr(m.declName) ++ [visibilityBits(m.access) + (if m.isConstant then 0 else 8)] }
+fun visibilityBits(m: Modifier): int = match m {
+    Modifier.PROTECTED -> 2
+    Modifier.PRIVATE -> 4
+    _ -> 1
+}
+
+syn Def.typeBytes: List<int> = []
+syn Class.typeBytes: List<int> = u2(this.typeIndex) ++ cstr(this.qualified)
+    ++ (if this.superClass == null then [0] else [1] ++ u2(this.superIndex))
+    ++ [if this.isAbstract then 1 else 0]
+    ++ [1] ++ u2(this.constructorIndex) ++ [visibilityBits(this.constructorAccess)]
+    ++ (if this.staticBlock == null then [0] else [1] ++ u2(this.staticIndex))
+    ++ memberBytes(this.staticMembers) ++ memberBytes(this.instanceMembers)
+// a namespace is an abstract class of static members
+syn Namespace.typeBytes: List<int> = u2(this.typeIndex) ++ cstr(this.qualified) ++ [0, 1]
+    ++ [1] ++ u2(this.constructorIndex) ++ [1]
+    ++ (if this.staticBlock == null then [0] else [1] ++ u2(this.staticIndex))
+    ++ memberBytes(this.staticMembers) ++ memberBytes(this.instanceMembers)
+
+// ---- the file ----
+
+syn CompilationUnit.units: List<Unit> = [this.main] ++ this.functions.map { it.unit ?: fail("no unit") }
+    ++ this.types.map { it.constructorUnit ?: fail("no unit") } ++ this.staticTypes.map { it.staticBlock ?: fail("no unit") }
+syn CompilationUnit.pool: List<Const> = this.units.flatMap { it.constants() }.distinct()
+fun Unit.constants(): List<Const> = this.code.flatMap { it.constants() } ++ this.params.flatMap { defaultConstants(it.1) }
+fun defaultConstants(c: Const?): List<Const> = if c == null then [] else c.all()
+syn CompilationUnit.poolIndex: Map<Const, int> = this.pool.withIndex().fold(empty) { acc, e -> acc ++ {e.1: e.0} }
+    where empty: Map<Const, int> = {:}
+
+// magic, module, version 1.2, the entry point, the global registers, the pool, the functions and the types
+syn CompilationUnit.bytes: List<int> =
+    [13, 14, 10, 13] ++ cstr(this.module) ++ [1, 2] ++ u2(0)
+    ++ u2(this.globalDecls.size) ++ this.globalDecls.flatMap { cstr(it.name) ++ [if it.kind == Kind.VARIABLE then 1 else 0] }
+    ++ u4(this.pool.size) ++ this.pool.withIndex().flatMap { u2(it.0) ++ it.1.entry(this.poolIndex) }
+    ++ u2(this.units.size) ++ this.units.flatMap { it.bytes(this.poolIndex) }
+    ++ u2(this.types.size) ++ this.types.flatMap { it.typeBytes }
+
+// ==== a readable listing ========================================================================
+
+syn CompilationUnit.listing: str = "module ${this.module}\n" + this.units.joinWith("") { it.listing() }
+fun Unit.listing(): str = "\nfunction ${this.index} ${this.name}(${this.params.joinWith(", ") { it.0 }})"
+    + "  // stack ${maxStack(this.code, this.params.size)}, locals ${this.locals}\n"
+    + this.code.withIndex().joinWith("") { "  ${it.0}: ${it.1.text(it.0)}\n" }
+fun Insn.text(at: int): str = match this {
+    Insn.OP(op) -> opText(op)
+    Insn.U1(op, arg) -> "${opText(op)} ${arg}"
+    Insn.U2(op, arg) -> "${opText(op)} ${arg}"
+    Insn.LINE(line) -> "NEW_LINE ${line}"
+    Insn.NAME(op, name) -> "${opText(op)} ${name}"
+    Insn.CONST(value) -> "LOAD_CONST ${value.text()}"
+    Insn.JUMP(op, offset) -> "${opText(op)} ${at + offset}"
+    Insn.BREAK -> "<break>"
+    Insn.CONTINUE -> "<continue>"
+}
+fun Const.text(): str = match this {
+    Const.INT(value) -> value.str()
+    Const.REAL(text) -> text
+    Const.STRING(text) -> "\"${text}\""
+    Const.BOOL(value) -> value.str()
+    Const.NULL -> "null"
+    Const.UTF8(text) -> text
+    Const.RANGE(from, to) -> "${from.text()}:${to.text()}"
+    Const.ARRAY(items) -> "[${items.joinWith(", ") { it.text() }}]"
+    Const.DICT(keys, values) -> "{${keys.zip(values).joinWith(", ") { "${it.0.text()}: ${it.1.text()}" }}}"
+}
+const opNames = ["PUSH_NULL", "PUSH_INT", "PUSH_BOOL", "LOAD_CONST", "PUSH_THIS", "LOAD_NATIVE", "LOAD_VIRTUAL",
+    "LOAD_BUILTIN", "SET_OWNER", "EXTEND", "LOAD_TYPE", "BUILD_TYPE", "POP", "NEW_LINE", "LOAD_GLOBAL", "STORE_GLOBAL",
+    "LOAD_LOCAL", "STORE_LOCAL", "LOAD_EXTERNAL", "STORE_EXTERNAL", "LOAD_INTERNAL", "STORE_INTERNAL", "LOAD_SUPER",
+    "STORE_SUPER", "LOAD_STATIC", "STORE_STATIC", "CONTAINER_READ", "CONTAINER_WRITE", "LOAD_ABSTRACT", "ADD", "SUB",
+    "MUL", "DIV", "IDIV", "MOD", "POW", "AND", "OR", "XOR", "NOT", "LT", "GT", "LEQ", "GEQ", "SHL", "SHR", "USHR",
+    "EQUALS", "NOT_EQUALS", "NEG", "POS", "GET_TYPE", "MAKE_ARRAY", "MAKE_DICT", "MAKE_RANGE", "GOTO", "BRANCH_IF_TRUE",
+    "BRANCH_IF_FALSE", "GET_ITR", "BRANCH_ITR", "ITR_NEXT", "ENTER_TRY", "LEAVE_TRY", "THROW", "CALL_INPLACE",
+    "CALL_MAPPED", "TO_MAP_ARG", "TO_INP_ARG", "RETURN", "CALL_SUPER", "IMPORT", "USE", "USE_MEMBERS", "LOAD_NAME", "DUP"]
+fun opText(op: int): str = opNames[op]
+
+// ==== the compiler ==============================================================================
+
+record Compiled {
+    diagnostics: List<Diagnostic>,
+    bytes: List<int>?,          // the .tscriptc file, if there are no errors
+    listing: str?               // its functions, readable
+}
+
+/** Compiles a TScript program. Throws a ParseException for a syntax error. */
+fun compile(source: str): Compiled = Compiled(
+    program.diagnostics,
+    if program.errors.size == 0 then program.bytes else null,
+    if program.errors.size == 0 then program.listing else null
+) where program = TScript.program(source)

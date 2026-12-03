@@ -16,6 +16,10 @@ what `forge -f` sees.
   the workspace folder), the package, the target (`kotlin`, `java`, `python`, `cpp`, `rust`, `ocaml`, `javascript`)
   and optimization.
 
+The [documentation of Forge](https://github.com/Leko1705/Forge/blob/main/docs/README.md) describes the language, with a
+tutorial, and [the page about VS Code](https://github.com/Leko1705/Forge/blob/main/docs/tools/vscode.md) the extension and
+the language server in more detail.
+
 ## Requirements
 
 Java 21 or newer. The extension looks for it in the setting `forge.java.home`, in `JAVA_HOME`, and on the `PATH`.

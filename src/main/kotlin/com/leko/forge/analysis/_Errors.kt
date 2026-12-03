@@ -163,6 +163,15 @@ fun attributeAlreadyDefined(span: SourceSpan?, owner: String, attrName: String):
         "attribute '$attrName' already defined for $owner"
     )
 
+/** A name that a list declares twice: `field 'rhs' already defined for node Sub`, `parameter 'x' already defined for f`. */
+fun nameAlreadyDefined(span: SourceSpan?, kind: String, name: String, owner: String): Diagnostic =
+    Diagnostic(
+        Severity.ERROR,
+        span,
+        "E007",
+        "$kind '$name' already defined for $owner"
+    )
+
 fun attributeNotFound(span: SourceSpan?, owner: String, attrName: String): Diagnostic =
     Diagnostic(
         Severity.ERROR,
@@ -322,6 +331,12 @@ fun noMatchCaseSpecified(span: SourceSpan?): Diagnostic =
         "E008",
         "no match case specified"
     )
+
+fun unreachableMatchCase(span: SourceSpan?): Diagnostic =
+    Diagnostic(Severity.ERROR, span, "E024", "unreachable case: the cases before it match all of its values")
+
+fun matchNotExhaustive(span: SourceSpan?, missing: String): Diagnostic =
+    Diagnostic(Severity.ERROR, span, "E024", "'match' does not cover all values: '$missing' is not matched; add the case or '_ -> ...'")
 
 fun cyclicDependencyDetected(span: SourceSpan?, name: String): Diagnostic =
     Diagnostic(

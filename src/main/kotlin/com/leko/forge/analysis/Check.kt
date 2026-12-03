@@ -1,5 +1,6 @@
 package com.leko.forge.analysis
 
+import ForgeParser
 import com.leko.forge.attr.Resolve
 import com.leko.forge.attr.SymTab
 import com.leko.forge.context.Context
@@ -66,23 +67,36 @@ class Check private constructor(context: Context) {
         return res
     }
 
-    /** [checkExists] of the type written at [at]; the diagnostics are reported there. */
-    fun checkExists(type: Type, at: ParserRuleContext?): Type = log.at(at?.span) { checkExists(type) }
+    /**
+     * [checkExists] of the type written at [at]. A name that is not found is reported at itself (`Local` in
+     * `Map<str, Local>`), other diagnostics at [at].
+     */
+    fun checkExists(type: Type, at: ParserRuleContext?): Type =
+        log.at(at?.span) { exists(type, at as? ForgeParser.TypeContext) }
 
-    fun checkExists(type: Type): Type {
+    fun checkExists(type: Type): Type = exists(type, null)
+
+    /** [checkExists] of [type], which is written as [tree] if that is known. */
+    private fun exists(type: Type, tree: ForgeParser.TypeContext?): Type {
+        var t = tree
+        while (t is ForgeParser.ParenTypeContext) t = t.type()
         return when (type) {
             ArbitraryType -> type
             NothingType -> type
             is TypeVar -> type
             BoolType -> type
-            is FunctionType -> FunctionType(
-                type.parameters.map { checkExists(it) },
-                checkExists(type.returnType)
-            )
+            is FunctionType -> {
+                val f = t as? ForgeParser.FunctionTypeContext
+                FunctionType(
+                    type.parameters.mapIndexed { i, p -> exists(p, f?.params?.getOrNull(i)) },
+                    exists(type.returnType, f?.ret)
+                )
+            }
             is ComplexType -> {
                 val sym = resolve.resolve(type)
+                val named = t as? ForgeParser.NamedTypeContext
                 if (sym == null) {
-                    log.diag(canNotFindIdentifier(null, displayName(type.name)))
+                    log.diag(canNotFindIdentifier(named?.name?.span, displayName(type.name)))
                     ErrorType
                 } else {
                     val params = when (sym) {
@@ -91,26 +105,26 @@ class Check private constructor(context: Context) {
                         else -> emptyList()
                     }
                     if (params.size != type.args.size) {
-                        log.diag(wrongTypeArguments(null, displayName(type.name), params.size, type.args.size))
+                        log.diag(wrongTypeArguments(named?.span, displayName(type.name), params.size, type.args.size))
                         ErrorType
                     } else {
-                        type.copy(args = type.args.map { checkExists(it) })
+                        type.copy(args = type.args.mapIndexed { i, a -> exists(a, named?.args?.getOrNull(i)) })
                     }
                 }
             }
             LongType -> type
-            is TupleType -> TupleType(type.elems.map { checkExists(it) })
+            is TupleType -> TupleType(type.elems.mapIndexed { i, e -> exists(e, (t as? ForgeParser.TupleTypeContext)?.elems?.getOrNull(i)) })
             NullType -> type
             ErrorType -> type
             FloatType -> type
             IntType -> type
-            is ListType -> ListType(checkExists(type.elem))
-            is MapType -> MapType(checkExists(type.key), checkExists(type.value))
-            is SetType -> SetType(checkExists(type.elem))
-            is OptionalType -> OptionalType(checkExists(type.elem))
+            is ListType -> ListType(exists(type.elem, (t as? ForgeParser.ListTypeContext)?.type()))
+            is MapType -> (t as? ForgeParser.MapTypeContext).let { m -> MapType(exists(type.key, m?.key), exists(type.value, m?.value)) }
+            is SetType -> SetType(exists(type.elem, (t as? ForgeParser.SetTypeContext)?.type()))
+            is OptionalType -> OptionalType(exists(type.elem, (t as? ForgeParser.OptionalTypeContext)?.ty))
             is ParserType -> {
                 if (resolve.resolve(type) == null) {
-                    log.diag(canNotFindParser(null, type.name))
+                    log.diag(canNotFindParser((t as? ForgeParser.NamedTypeContext)?.name?.span, type.name))
                     ErrorType
                 } else {
                     type
@@ -118,7 +132,7 @@ class Check private constructor(context: Context) {
             }
             StrType -> type
             PortType, PortRefType, is FlowGraphType -> type
-            is TerminalRuleProduction -> TerminalRuleProduction(checkExists(type.actual))
+            is TerminalRuleProduction -> TerminalRuleProduction(exists(type.actual, t))
         }
     }
 

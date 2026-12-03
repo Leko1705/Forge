@@ -1,5 +1,7 @@
 package com.leko.forge.intellij
 
+import com.intellij.codeInsight.lookup.Lookup
+import com.intellij.codeInsight.template.impl.TemplateManagerImpl
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 
 class ForgeCompletionTest : BasePlatformTestCase() {
@@ -73,6 +75,29 @@ class ForgeCompletionTest : BasePlatformTestCase() {
         myFixture.checkResult("$program\nfun f(s: str): str = s.upper()")
     }
 
+    /** After `?.` the members of the value when it is not null. */
+    fun testMembersAfterASafeCall() {
+        assertContains(complete("fun f(d: Diagnostic?): int? = d?.<caret>"), "msg", "line")
+        myFixture.configureByText("a.forge", "$program\nfun f(s: str?): str? = s?.upp<caret>")
+        myFixture.completeBasic()
+        myFixture.checkResult("$program\nfun f(s: str?): str? = s?.upper()")
+    }
+
+    fun testContributions() {
+        val decls = "node Root(exprs: List<Expr>)\ncoll Root.diagnostics: List<Diagnostic> = []\ncoll Root.names: List<str> = []\n" +
+            "inh root: Root = fail(\"no root\")\ninh Root.root { exprs[i] <- this }\n"
+        // the receiver, before `.diagnostics` and without it
+        assertContains(complete(decls + "contrib Num -> this.<caret>.diagnostics = []"), "root", "depth")
+        assertContains(complete(decls + "contrib Num -> this.<caret>"), "root", "depth")
+        // the collections of the receiver
+        assertContains(complete(decls + "contrib Num -> this.root.<caret>"), "diagnostics", "names")
+        assertContains(complete(decls + "contrib Num -> this.root.<caret> = []"), "diagnostics", "names")
+        // the value: the collection so far
+        myFixture.configureByText("a.forge", "$program\n${decls}contrib Num -> this.root.diagnostics = diagnos<caret>")
+        myFixture.completeBasic()
+        assertTrue(myFixture.editor.document.text, myFixture.editor.document.text.endsWith("= diagnostics"))
+    }
+
     fun testEnumConstants() {
         assertContains(complete("syn Num.type: Type = Type.<caret>"), "INT", "ERROR")
         assertContains(complete("fun f(t: Type): bool = match t { Type.<caret> -> true  _ -> false }"), "INT", "ERROR")
@@ -112,5 +137,40 @@ class ForgeCompletionTest : BasePlatformTestCase() {
     fun testNothingInCommentsAndStrings() {
         assertEquals(emptyList<String>(), complete("// this.<caret>"))
         assertEquals(emptyList<String>(), complete("const s = \"this.<caret>\""))
+    }
+
+    /** Completes [code] (after the program) and chooses [name]. */
+    private fun choose(code: String, name: String) {
+        TemplateManagerImpl.setTemplateTesting(testRootDisposable)
+        myFixture.configureByText("a.forge", "$program\n$code")
+        val elements = myFixture.completeBasic()
+        if (elements != null) {
+            myFixture.lookup.currentItem = elements.first { it.lookupString == name }
+            myFixture.finishLookup(Lookup.NORMAL_SELECT_CHAR)
+        }
+    }
+
+    private fun nextField() = TemplateManagerImpl.getTemplateState(myFixture.editor)!!.nextTab()
+
+    fun testALambdaFollowsAFunctionOfOne() {
+        choose("fun f(xs: List<int>): List<int> = xs.ma<caret>", "map")
+        myFixture.checkResult("$program\nfun f(xs: List<int>): List<int> = xs.map { <caret> }")
+    }
+
+    fun testALambdaWithParametersFollowsTheArguments() {
+        choose("fun f(xs: List<int>): int = xs.fol<caret>", "fold")
+        // first the arguments, then the parameters of the lambda, then its body
+        myFixture.checkResult("$program\nfun f(xs: List<int>): int = xs.fold(<caret>) { acc, i ->  }")
+        myFixture.type("0")
+        nextField()
+        nextField()
+        nextField()
+        myFixture.checkResult("$program\nfun f(xs: List<int>): int = xs.fold(0) { acc, i -> <caret> }")
+        assertNull(TemplateManagerImpl.getTemplateState(myFixture.editor))
+    }
+
+    fun testNoLambdaWhereTheCallIsWritten() {
+        choose("fun f(xs: List<int>): List<int> = xs.ma<caret> { it }", "map")
+        myFixture.checkResult("$program\nfun f(xs: List<int>): List<int> = xs.map<caret> { it }")
     }
 }

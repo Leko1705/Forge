@@ -69,7 +69,7 @@ syn Plus.type: Type = match [this.lhs.type, this.rhs.type] {
     _ -> Type.ERROR("can not add " + this.lhs.type.repr() + " and " + this.rhs.type.repr())
 }
 syn Call.type: Type = Type.INT
-syn Maybe.type: Type = if this.inner == null then Type.STR else this.inner!!.type
+syn Maybe.type: Type = if this.inner == null then Type.STR else this.inner.type
 
 syn Expr.size: int = 1
 syn Plus.size: int = 1 + this.lhs.size + this.rhs.size
@@ -124,7 +124,7 @@ fun nested(t: List<Type>): str = match t {
 fun ints(xs: List<int>): str = xs.fold("") { acc, x -> acc + (if acc == "" then "" else ",") + x.text() }
 fun strs(xs: List<str>): str = xs.fold("") { acc, x -> acc + (if acc == "" then "" else ",") + x }
 fun b(v: bool): str = if v then "true" else "false"
-fun opt(v: int?): str = if v == null then "null" else v!!.text()
+fun opt(v: int?): str = if v == null then "null" else v.text()
 fun countMap(xs: List<str>): Map<str, int> = xs.fold(empty) { acc, x -> acc ++ {x: (if x in acc then acc[x] + 1 else 1)} }
     where empty: Map<str, int> = {:}
 fun arith(): List<int> = [7 / 2, -7 / 2, 7 % 3, -7 % 3, 2147483647 + 1, 65536 * 65536, -(3 - 5), 6 & 3, 6 | 3]
@@ -140,6 +140,16 @@ fun records(): List<str> = [
 ]
 fun mapKeys(): str = {Type.INT: "i", Type.ERROR("e"): "e"}[Type.ERROR("e")] + {Type.INT: "i"}[Type.INT]
 fun elvis(x: str?): str = x ?: "default"
+record Chain { value: int, next: Chain?, label: str?, on: (int) -> int }
+fun Chain.twice(): int = this.value * 2
+val Chain.half: int = this.value / 2
+// a?.b: null if a is
+// smart casts: after `x != null`, x is an int
+fun smartCasts(x: int?, c: Chain?): str = (if x != null then (x + 1).text() else "none") + " " + (if x == null then "none" else (x * 2).text())
+    + " " + (if c != null && c.next != null then c.next.value.text() else "-") + " " + b(x == null || x > 3)
+    + " " + (if c == null then 0 else [1, 2].map { it + c.value }.sum()).text()
+fun safeCalls(c: Chain?): str = opt(c?.value) + " " + opt(c?.next?.value) + " " + opt(c?.twice()) + " " + opt(c?.half)
+    + " " + (c?.label?.upper() ?: "-") + " " + opt(c?.on(1))
 fun scale(x: int, f: float): float = x * f
 fun floats(): List<str> = [b(scale(2, 1.5) == 3.0), b(1.5 < 2.5), b(scale(3, 0.5) > 1.0)]
 
@@ -228,7 +238,7 @@ syn Cond.uses: List<str> = this.vars
 syn Assign.uses: List<str> = this.value.vars
 syn Assign.defs: List<str> = [this.target]
 syn Print.uses: List<str> = this.value.vars
-syn Return.uses: List<str> = if this.value == null then [] else this.value!!.vars
+syn Return.uses: List<str> = if this.value == null then [] else this.value.vars
 
 circular([]) Vertex.liveOut: List<str> = cfg.succ(this).fold(none) { acc, s -> union(acc, s.liveIn) } where none: List<str> = []
 circular([]) Vertex.liveIn: List<str> = union(this.uses, minus(this.liveOut, this.defs))
@@ -369,7 +379,7 @@ fun childrenOf(p: MProg): List<str> = [
     "lowered scope " + p.stmts[0].lowered.code + " " + b(p.stmts[0].lowered != p.stmts[0]),
     "copied " + copied(p.stmts[0])
 ]
-fun seenOf(d: MDecl?): str = if d == null then "none" else d!!.seen
+fun seenOf(d: MDecl?): str = if d == null then "none" else d.seen
 // a node that already has a parent is copied when it becomes a child of another one
 fun copied(s: MStmt): str = (s.code + " " + other.code + " " + b(other.stmts[0] != s) + " " + s.size.text()) where other = MBlock([s])
 
@@ -593,6 +603,10 @@ fun report(): List<str> = attributes(prog()) ++ [
     "merge " + ({"a": 1} ++ {"b": 2} ++ {"a": 3})["a"].text() + " " + ({"a": 1} ++ {"b": 2}).size.text(),
     "lists " + ints([1, 2] ++ [3]) + " " + b(2 in [1, 2]) + " " + b(5 in [1, 2]) + " " + b(4 !in [1]) + " " + [5, 6, 7][1].text(),
     "elvis " + elvis(null) + " " + elvis("x") + " " + opt(null) + " " + opt(4),
+    "smart " + smartCasts(null, null) + "; " + smartCasts(5, Chain(1, Chain(2, null, null, { x -> x }), null, { x -> x }))
+        + "; " + smartCasts(2, Chain(1, null, null, { x -> x })),
+    "safe " + safeCalls(null) + "; " + safeCalls(Chain(4, Chain(6, null, null, { x -> x }), "a", { x -> x + 10 }))
+        + "; " + safeCalls(Chain(8, null, null, { x -> x * 3 })),
     "floats " + strs(floats()),
     "logic " + b(true && !false) + b(false || false) + b(true ^ true),
     "strings " + ("a" + "b") + b("ab" == "a" + "b") + b("a" != "a"),

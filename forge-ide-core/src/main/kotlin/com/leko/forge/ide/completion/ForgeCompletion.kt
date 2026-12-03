@@ -33,7 +33,8 @@ enum class ForgeCandidateKind {
 
 /**
  * A completion: [name] to insert, [type] and [tail] (parameters) to show; [call] if it is called, so that
- * parentheses follow it ([hasParameters]: the caret goes between them).
+ * parentheses follow it ([hasParameters]: the caret goes between them). [lambda] for a function whose last parameter
+ * is a function: it is called with a lambda after it, `xs.map { }`, `xs.fold(init) { acc, x -> }`.
  */
 data class ForgeCandidate(
     val name: String,
@@ -42,7 +43,14 @@ data class ForgeCandidate(
     val tail: String? = null,
     val call: Boolean = false,
     val hasParameters: Boolean = false,
+    val lambda: ForgeTrailingLambda? = null,
 )
+
+/**
+ * The lambda after a call: [arguments] are the names of the parameters before it (in parentheses, none without
+ * them), [parameters] the names of the lambda's own parameters; empty if it has one, `it`, or none.
+ */
+data class ForgeTrailingLambda(val arguments: List<String>, val parameters: List<String>)
 
 /**
  * The completions at [offset] of [text], the text of the file with a dummy identifier at the caret
@@ -56,6 +64,12 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
     fun candidates(): List<ForgeCandidate> {
         // the program as it is, with the dummy identifier: what an expression is, what a receiver's type is
         ForgeSemantics.analyze(text, file, host) { analysis -> complete(analysis, full = true) }?.let { return it }
+        // `contrib N -> this.|` without its `= value` yet: analyzed with one
+        contribWithoutValue()?.let { completed ->
+            ForgeCompletion(completed, offset, file, host).let { c ->
+                ForgeSemantics.analyze(completed, file, host) { analysis -> c.complete(analysis, full = true) }
+            }?.let { return it }
+        }
         // an incomplete declaration can not be analyzed: the rest of the program can, without it
         val (start, end) = declarationRange()
         val blanked = text.substring(0, start) + text.substring(start, end).replace(Regex("[^\\n]"), " ") + text.substring(end)
@@ -83,6 +97,16 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
         val start = (caretLine downTo 0).map { lineStarts[it] }.firstOrNull(::startsDeclaration) ?: 0
         val end = lineStarts.drop(caretLine + 1).firstOrNull(::startsDeclaration) ?: text.length
         return start to end
+    }
+
+    /** [text] with ` = null` after the contribution of the caret if it has no value yet, else `null`. */
+    private fun contribWithoutValue(): String? {
+        val (start, end) = declarationRange()
+        val inDeclaration = tokens.filter { it.type != Token.EOF && it.startIndex >= start && it.stopIndex < end }
+        if (inDeclaration.firstOrNull()?.type != ForgeLexer.CONTRIB || inDeclaration.any { it.type == ForgeLexer.ASSIGN }) return null
+        val last = inDeclaration.lastOrNull { it.channel == Token.DEFAULT_CHANNEL } ?: return null
+        if (last.stopIndex + 1 < offset) return null
+        return text.substring(0, last.stopIndex + 1) + " = null" + text.substring(last.stopIndex + 1)
     }
 
     /** The terminal of the caret's token in [tree], with its parents. */
@@ -143,7 +167,14 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
             }
         }
 
-        // members: after `.` in an expression
+        // members: after `.` in an expression, and after `?.` those of the value that is not null
+        if (full && analysis != null && context != null && token != null && tokenType(-1) == ForgeLexer.SAFE_DOT) {
+            when (context) {
+                is ForgeParser.FieldAccessContext -> if (token === context.name) return members(analysis, context.receiver, safe = true)
+                is ForgeParser.MethodCallContext -> if (token === context.name) return members(analysis, context.receiver, safe = true)
+                else -> {}
+            }
+        }
         if (full && analysis != null && context != null && token != null && tokenType(-1) == ForgeLexer.DOT) {
             when (context) {
                 is ForgeParser.FieldAccessContext -> if (token === context.name) return members(analysis, context.receiver)
@@ -152,10 +183,12 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
                     val enum = globals?.types?.firstOrNull { it.name == context.receiver.text } as? EnumSymbol
                     return enum?.items.orEmpty().map(::enumItem)
                 }
+                // the collection attributes first; the other members continue the receiver, `this.root.diagnostics`
                 is ForgeParser.ContribContext -> if (token === context.collName) {
                     val type = context.receiver.typeOrNull ?: return emptyList()
-                    val node = globals?.symTab?.get(type) as? NodeSymbol ?: return emptyList()
-                    return globals.typeMap.nodeAttributes[node].orEmpty().filterIsInstance<CollSymbol>().map { attribute(it) }
+                    val node = globals?.symTab?.get(type) as? NodeSymbol
+                    val collections = node?.let { globals.typeMap.nodeAttributes[it] }.orEmpty().filterIsInstance<CollSymbol>().map { attribute(it) }
+                    return (collections + members(analysis, context.receiver)).distinctBy { it.name to it.call }
                 }
                 else -> {}
             }
@@ -217,6 +250,10 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
         // an expression: locals, constants, functions, types, and the keywords of expressions
         val inFlow = generateSequence(context) { it.parent as? ParserRuleContext }.any { it is ForgeParser.FlowDefContext }
         return buildList {
+            // in the value of a contribution: the collection so far, by its name if it has no alias
+            generateSequence(context) { it.parent as? ParserRuleContext }.filterIsInstance<ForgeParser.ContribContext>().firstOrNull()
+                ?.takeIf { it.alias == null && it.value != null && token != null && token.startIndex >= it.value.start.startIndex }
+                ?.let { c -> add(ForgeCandidate(c.collName.text, ForgeCandidateKind.LOCAL_VARIABLE, (c.symbol as? CollSymbol)?.type?.display())) }
             addAll(locals(tree))
             globals?.let { g ->
                 g.constants.forEach { add(ForgeCandidate(qualified(it.name), ForgeCandidateKind.CONSTANT, it.type.display())) }
@@ -240,12 +277,12 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
     }
 
     /** The members the compiler resolves for the type of [receiver]. */
-    private fun members(analysis: ForgeAnalysis, receiver: ForgeParser.ExpressionContext): List<ForgeCandidate> {
+    private fun members(analysis: ForgeAnalysis, receiver: ForgeParser.ExpressionContext, safe: Boolean = false): List<ForgeCandidate> {
         val resolve = Resolve.instance(analysis.context)
         val globals = Globals(analysis)
         val receiverSymbol = (receiver as? ForgeParser.IdentifierContext)?.symbol
         val (type, receiverKind) = if (receiverSymbol != null && receiverSymbol.kind == Kind.TYP) receiverSymbol.type to Kind.TYP
-            else (receiver.typeOrNull ?: return emptyList()) to Kind.VAL
+            else (receiver.typeOrNull ?: return emptyList()).let { if (safe && it is OptionalType) it.elem else it } to Kind.VAL
         if (type == ErrorType || type is OptionalType) return emptyList()
         // every name a member can have; the compiler decides which are members of this type
         val names = buildSet {
@@ -338,7 +375,35 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
 
     private fun function(symbol: FunctionSymbol, kind: ForgeCandidateKind) = ForgeCandidate(
         if (symbol.receiver == null) qualified(symbol.name) else symbol.name, kind, symbol.returnType.display(), params(symbol.params), call = true, hasParameters = symbol.params.isNotEmpty(),
+        lambda = (symbol.params.lastOrNull()?.type as? FunctionType)?.let { f ->
+            ForgeTrailingLambda(symbol.params.dropLast(1).map { it.name }, if (f.parameters.size < 2) emptyList() else lambdaParameters(f))
+        },
     )
+
+    /**
+     * Names for the parameters of a lambda of type [f], as the standard library writes them: `acc` for the one of the
+     * result's type that comes first (`{ acc, x -> }` for `fold`), `x`, `y`, ... for type parameters, the initial of
+     * a builtin type, the type's name for nodes, records and enums.
+     */
+    private fun lambdaParameters(f: FunctionType): List<String> {
+        val used = mutableSetOf<String>()
+        var variables = 0
+        return f.parameters.mapIndexed { i, type ->
+            val name = when {
+                i == 0 && type == f.returnType -> "acc"
+                type is com.leko.forge.types.TypeVar -> listOf("x", "y", "z").getOrElse(variables++) { "x" }
+                type == com.leko.forge.types.IntType -> "i"
+                type == com.leko.forge.types.LongType -> "l"
+                type == com.leko.forge.types.FloatType -> "f"
+                type == com.leko.forge.types.StrType -> "s"
+                type == com.leko.forge.types.BoolType -> "b"
+                type is com.leko.forge.types.ListType -> "xs"
+                type is com.leko.forge.types.ComplexType -> qualified(type.name).substringAfterLast("::").replaceFirstChar { it.lowercase() }
+                else -> "x"
+            }
+            generateSequence(name) { null }.plus(generateSequence(2) { it + 1 }.map { "$name$it" }).first { used.add(it) }
+        }
+    }
 
     private fun params(params: List<VarSymbol>) = params.joinToString(", ", "(", ")") { "${it.name}: ${it.type.display()}" }
 

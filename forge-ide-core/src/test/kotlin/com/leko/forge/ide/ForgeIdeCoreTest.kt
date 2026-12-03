@@ -95,6 +95,10 @@ class ForgeIdeCoreTest {
         val text = "node A(n: int)\nsyn A.x: int = \"text\"\nsyn A.y: Missing = 0"
         val errors = ForgeDiagnostics.analyze(ForgeSource(text, null), ForgeHost.DISK).filter { it.severity == ForgeSeverity.ERROR }
         assertEquals(setOf("\"text\"", "Missing"), errors.map { text.substring(it.range!!.start, it.range!!.end) }.toSet())
+        // a name in a type: the name, not the whole type
+        val nested = "record Scope { vars: Map<str, Local>, next: int }"
+        val unknown = ForgeDiagnostics.analyze(ForgeSource(nested, null), ForgeHost.DISK).filter { it.severity == ForgeSeverity.ERROR }
+        assertEquals(listOf("Local"), unknown.map { nested.substring(it.range!!.start, it.range!!.end) })
     }
 
     @Test
@@ -173,6 +177,28 @@ class ForgeIdeCoreTest {
         assertEquals(ForgeCandidateKind.FIELD, n.kind)
         val top = "${ForgeCompletion.DUMMY_PREFIX}\nnode A(n: int)"
         assertTrue(ForgeCompletion(top, 0, null, ForgeHost.DISK).candidates().any { it.name == "node" && it.kind == ForgeCandidateKind.KEYWORD })
+    }
+
+    @Test
+    fun completesContributions() {
+        val d = ForgeCompletion.DUMMY_PREFIX
+        val base = "import \"std\"\nnode Root(ids: List<Identifier>)\nnode Identifier(name: str)\nrecord Diagnostic { msg: str }\n" +
+            "coll Root.diagnostics: List<Diagnostic> = []\ninh root: Root? = null\ninh Root.root { ids[i] <- this }\n"
+        fun names(line: String, typed: String = ""): Set<String> {
+            val text = base + line.replace("|", typed + d)
+            val offset = text.indexOf(d)
+            return ForgeCompletion(text, offset, null, ForgeHost.DISK).candidates().map { it.name }.toSet()
+        }
+        // the value: what the collection is so far, by its name or alias
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.diagnostics = |", "diagnos"))
+        assertTrue("d" in names("contrib Identifier -> this.root!!.diagnostics as d = |"))
+        // the receiver
+        assertTrue("root" in names("contrib Identifier -> this.| = []", "ro"))
+        assertTrue("root" in names("contrib Identifier -> this.|.diagnostics = []", "ro"))
+        assertTrue("root" in names("contrib Identifier -> this.|"))
+        // the collection
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.| = []", "di"))
+        assertTrue("diagnostics" in names("contrib Identifier -> this.root!!.|"))
     }
 
     @Test
