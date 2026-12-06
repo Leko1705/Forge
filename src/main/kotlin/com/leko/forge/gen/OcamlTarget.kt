@@ -88,7 +88,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
         return out.toString()
     }
 
-    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.name in setOf("graphOf", "spanOf")
+    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.body == null && fn.name in setOf("graphOf", "spanOf", "childrenOf")
     private fun itemConst(item: EnumItem) = "e_${item.enumName}_${item.itemName}"
 
     private fun functionId(fn: Function): String {
@@ -619,6 +619,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
             }
             owner == null && fn.body == null && fn.name == "graphOf" -> "(Rt.graph_from ${args(v.args)})"
             owner == null && fn.body == null && fn.name == "spanOf" -> "(Rt.span_of ${args(v.args)})"
+            owner == null && fn.body == null && fn.name == "childrenOf" -> "(Rt.children_of ${args(v.args)})"
             fn.body == null -> "(!ext_${s.functionName(fn)} ${args(all)})"
             else -> "(${functionId(fn)} ${args(all)})"
         }

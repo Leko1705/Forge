@@ -470,6 +470,25 @@ class Attr private constructor(context: Context) {
             return null
         }
 
+        /**
+         * `error N if cond: message code "E1"`: the condition, message and code are computed like a syn equation of N.
+         * The node symbol is attached for the generated code.
+         */
+        override fun visitDiagnosticRule(ctx: ForgeParser.DiagnosticRuleContext): Type? {
+            val node = resolve.resolve(ctx.node.text) as? NodeSymbol
+            if (node == null) {
+                log.diag(nodeNotFound(ctx.node.span, ctx.node.text))
+                return null
+            }
+            ctx.attach("node", node)
+            withReceiver(node.type) {
+                withExpected(BoolType) { chk.checkAssignable(BoolType, ctx.cond.attribType()) }
+                withExpected(StrType) { chk.checkAssignable(StrType, ctx.message.attribType()) }
+                ctx.code?.let { code -> withExpected(StrType) { chk.checkAssignable(StrType, code.attribType()) } }
+            }
+            return null
+        }
+
         /** `node N(...): I by tree`: the tree is computed like a syn equation of N and must be an I. */
         override fun visitForwarding(ctx: ForgeParser.ForwardingContext): Type? {
             val sym = ctx.symbol ?: return null

@@ -25,7 +25,8 @@ library.
 | `List<int>`, `List<long>`, `List<float>` | `sum()`; `max()`, `min()` of ints and floats (fail for an empty list)   |
 | `Set<T>`  | `size`, `toList()`, `remove(x)`, `map(f)` (a list), `fold(init, f)` (in the order the elements were added) |
 | `Map<K, V>` | `size`, `keys()`, `values()` (lists, in the order of the map), `remove(key)`, `entries()` (`(key, value)` tuples), `mapValues(f)` |
-| graphs    | `graphOf(entry, edges)`, `spanOf(node)`, and the methods of `Graph`; see [Graphs and flows](graphs.md) |
+| graphs    | `graphOf(entry, edges)`, `spanOf(node)`, `childrenOf(node)`, and the methods of `Graph`; see [Graphs and flows](graphs.md) |
+| diagnostics | the module `diag`: `Diagnostic`, `Severity`, `Fix`, `Edit`, `diagnosticsOf`, `format`; see [Diagnostics](diagnostics.md) |
 
 ## Functions without a receiver
 
@@ -59,4 +60,4 @@ show and go to.
 
 ---
 
-← [Parsers](parsers.md) · [Language reference](README.md) · Next: [The command line compiler](../tools/command-line.md) →
+← [Diagnostics](diagnostics.md) · [Language reference](README.md) · Next: [The command line compiler](../tools/command-line.md) →

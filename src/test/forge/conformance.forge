@@ -588,6 +588,24 @@ fun recovery(): List<str> = [
     "strict " + strs(Rec.program("let a = f(1, 2) + 3; while a do print a; end").stmts.map { it.rshow })
 ]
 
+// ---- diagnostics ----------------------------------------------------------------------------------
+
+error RVar if this.name == "zz": "unknown name '${this.name}'" code "E" + "001"
+warning RLet if this.name.size == 1: "short name '${this.name}'"
+info RStmt if this is RPrint: "a print"
+// written by hand: with a related position and a fix; the rules of RStmt come after it
+syn RWhile.reported: List<diag::Diagnostic> = [diag::Diagnostic(diag::Severity.WARNING, "W1", "a loop", spanOf(this),
+    [(spanOf(this.cond)!!, "its condition")], [diag::Fix("remove it", [diag::Edit(spanOf(this)!!, "")])])]
+// an error node: what is in it is not reported
+syn RBad.reported: List<diag::Diagnostic> = [diag::Diagnostic(diag::Severity.ERROR, null, "never", spanOf(this), [], [])]
+
+fun diagChecked(src: str): List<str> = diag::diagnosticsOf(r.value, r.errors).map { it.format(src) } where r = Rec.programWithErrors(src)
+
+fun diagnostics(): List<str> =
+    diagChecked("let a = 1;\nprint zz;\nlet = 2;\nwhile 1 do\n\tprint zz; end")
+    ++ [strs(diag::diagnosticsOf(Rec.program("while 1 do end"), []).map { it.format("") + " " + strs(it.fixes.map { f -> f.title }) })]
+    ++ [b(diag::diagnosticsOf(null, []) == []) + " " + strs(diag::diagnosticsOf(RPrint(RVar("zz")), []).map { it.headline() })]
+
 // ---- constants: inlined ------------------------------------------------------------------------
 
 const label = "const"
@@ -727,7 +745,7 @@ fun report(): List<str> = attributes(prog()) ++ [
     failing(),
     standard(),
     properties()
-] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ optionalChildren() ++ parsing() ++ binary() ++ recovery()
+] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ optionalChildren() ++ parsing() ++ binary() ++ recovery() ++ diagnostics()
 
 ext fun int.text(): str
 ext fun str.toInt(): int

@@ -205,6 +205,7 @@
         { "comment": "soft keywords: child syn, node N(...): I by tree", "name": "storage.modifier.forge", "match": "\\bchild(?=\\s+syn\\b)|(?<=[A-Za-z0-9_)]\\s)by(?=\\s+(this\\b|[A-Z]))" },
         { "name": "keyword.control.forge", "match": "\\b(if|then|else|match|for|with|where)\\b" },
         { "name": "keyword.control.forge", "match": "\\brecover\\s+while\\b" },
+        { "comment": "diagnostic rules: error N if cond: message code c", "name": "storage.type.forge", "match": "^\\s*(error|warning|info)(?=\\s+[A-Za-z_][A-Za-z0-9_:]*\\s+if\\b)" },
         { "name": "keyword.operator.word.forge", "match": "!in\\b|\\b(in|is|as)\\b" },
         { "name": "constant.language.boolean.forge", "match": "\\b(true|false)\\b" },
         { "name": "constant.language.null.forge", "match": "\\bnull\\b" },

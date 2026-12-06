@@ -1066,6 +1066,11 @@ function spanOf(node) {
     return node instanceof $Node ? node.$span : null;
 }
 
+/** The children of node in the order of its fields; none for a vertex that is not a node. */
+function $childrenOf(node) {
+    return node instanceof $Node ? Array.from(node.$children()) : [];
+}
+
 // ==== parser runtime ===============================================================================
 
 /** A failed parse: where it failed and what would have been accepted there. */

@@ -675,6 +675,7 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
             }
             owner == null && fn.body == null && fn.name == "graphOf" -> "rt::graph_from(${refs(v.args)})"
             owner == null && fn.body == null && fn.name == "spanOf" -> "rt::span_of(${refs(v.args)})"
+            owner == null && fn.body == null && fn.name == "childrenOf" -> "rt::children_of(${refs(v.args)})"
             fn.body == null -> "super::${moduleName}_externals::${s.functionName(fn)}(${owned(all)})"
             else -> "${functionId(fn)}(${owned(all)})"
         }

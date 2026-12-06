@@ -68,7 +68,7 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
         return out.toString()
     }
 
-    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.name in setOf("graphOf", "spanOf")
+    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.body == null && fn.name in setOf("graphOf", "spanOf", "childrenOf")
 
     // ---- declarations ------------------------------------------------------------------------------
 
@@ -680,6 +680,7 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
             owner is ParserType -> "${gid(owner.name)}.${id(fn.name)}(${args(v.args)})"
             owner is FlowGraphType || (owner is ComplexType && owner.name == GRAPH) ->
                 "${expr(receiver!!)}.${fn.name}(${args(v.args)})"
+            owner == null && fn.body == null && fn.name == "childrenOf" -> "_children_of(${args(v.args)})"
             owner == null && fn.body == null && fn.name in setOf("graphOf", "spanOf") -> "${fn.name}(${args(v.args)})"
             receiver != null -> "${functionId(fn)}(${(listOf(receiver) + v.args).joinToString(", ") { expr(it) }})"
             else -> "${functionId(fn)}(${args(v.args)})"

@@ -834,6 +834,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
             owner is ComplexType && owner.name == GRAPH -> "((Graph) (${expr(receiver!!)})).${fn.name}(${typedArgs(v.args, types)})"
             owner == null && fn.body == null && fn.name == "graphOf" -> "graphOf(${typedArgs(v.args, types)})"
             owner == null && fn.body == null && fn.name == "spanOf" -> "spanOf(${args(v.args)})"
+            owner == null && fn.body == null && fn.name == "childrenOf" -> "__childrenOf(${args(v.args)})"
             else -> {
                 val all = (listOfNotNull(receiver) + v.args)
                 val allTypes = listOfNotNull(owner) + types

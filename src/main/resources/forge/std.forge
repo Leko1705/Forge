@@ -584,3 +584,97 @@ ext fun Graph.reversePostorder(): List<Vertex>
 
 /** The graph in the dot language of Graphviz. */
 ext fun Graph.toDot(): str
+
+/**
+ * The children of [n] in the order of its fields: the nodes in its fields, also in their lists; none for a vertex
+ * that is not a node.
+ */
+ext fun childrenOf(n: Vertex): List<Vertex>
+
+// ---- diagnostics -------------------------------------------------------------------------------------------
+// The errors and warnings of a compiler, in one structure that every tool can read: written with
+// `error Var if this.decl == null: "unknown name '${this.name}'" code "E001"` and collected by `diag::diagnosticsOf`.
+
+/**
+ * The diagnostics reported on a node: those of the `error`, `warning` and `info` rules of its type, after those of an
+ * equation `syn N.reported = ...` written by hand (for diagnostics with related positions or fixes).
+ */
+syn Vertex.reported: List<diag::Diagnostic> = []
+
+/** Whether the node is an error node, one that a `recover` of a parser makes: no diagnostics are reported inside it. */
+syn Vertex.isErrorNode: bool = false
+
+mod diag {
+    enum Severity { ERROR, WARNING, INFO }
+
+    /** Replace the text of [span] with [text]. */
+    record Edit { span: Span, text: str }
+
+    /** A change that fixes a problem, e.g. `Fix("insert ';'", [Edit(at, ";")])`. */
+    record Fix { title: str, edits: List<Edit> }
+
+    /**
+     * A problem in the input: its [severity], an optional [code] (`"E001"`), the [message], where it is ([span], `null`
+     * for a node that was not parsed), other places that explain it ([related]) and ways to fix it ([fixes]).
+     */
+    record Diagnostic {
+        severity: Severity,
+        code: str?,
+        message: str,
+        span: Span?,
+        related: List<(Span, str)>,
+        fixes: List<Fix>
+    }
+
+    /** The name of a severity, as in messages: `error`, `warning`, `info`. (Not a method: `name()` is a common member of traits.) */
+    fun severityName(s: Severity): str = match s { Severity.ERROR -> "error"  Severity.WARNING -> "warning"  Severity.INFO -> "info" }
+
+    /**
+     * All diagnostics of the tree [root] and the syntax [errors] of its parse, in the order of the input: the
+     * diagnostics of the error nodes and of the nodes in them are left out, since a syntax error explains them.
+     * For a tree that was not parsed with recovery, [errors] is `[]`; [root] is `null` for input that could not be
+     * recovered (`ParseResult.value`).
+     */
+    fun diagnosticsOf(root: Vertex?, errors: List<ParseError>): List<Diagnostic> =
+        (errors.map { it.diagnostic() } ++ (if root == null then none else reportedIn(root))).sortedWith { a, b -> compareDiagnostics(a, b) }
+        where none: List<Diagnostic> = []
+
+    /** The diagnostics of [n] and of the nodes below it, outside of error nodes. */
+    fun reportedIn(n: Vertex): List<Diagnostic> =
+        if n.isErrorNode then none else n.reported ++ childrenOf(n).flatMap { reportedIn(it) }
+        where none: List<Diagnostic> = []
+
+    /** By position: those without one come first, then by offset. */
+    fun compareDiagnostics(a: Diagnostic, b: Diagnostic): int =
+        if a.span == null then (if b.span == null then 0 else -1)
+        else if b.span == null then 1
+        else a.span.offset - b.span.offset
+
+    /** A syntax error as a diagnostic. */
+    fun ParseError.diagnostic(): Diagnostic = Diagnostic(Severity.ERROR, null, this.message, this.span, [], [])
+
+    /** The first line of [format]: `main.lang:3:7: error[E001]: unknown name 'x'`. */
+    fun Diagnostic.headline(): str =
+        (if this.span == null then "" else at(this.span) + ": ") + severityName(this.severity)
+        + (if this.code == null then "" else "[" + this.code + "]") + ": " + this.message
+
+    /** Where a span is: `main.lang:3:7`, without the source if it has none. */
+    fun at(span: Span): str = (if span.source == null then "" else span.source + ":") + span.line.str() + ":" + span.column.str()
+
+    /**
+     * The diagnostic as a compiler prints it: the [headline], then the line of [source] it is in with `^` under it,
+     * and a `note` line per related position. Without a span or with an empty [source], only the headline and notes.
+     */
+    fun Diagnostic.format(source: str): str =
+        this.headline() + excerpt + this.related.fold("") { acc, r -> acc + "\n  " + at(r.0) + ": note: " + r.1 }
+        where excerpt = if this.span == null || source == "" then "" else showLine(source, this.span)
+
+    /** The line of [span] in [source] and carets under the span (to the end of the line at most). */
+    fun showLine(source: str, span: Span): str =
+        if span.line < 1 || span.line > lines.size then "" else "\n" + text + "\n" + pad + carets
+        where lines = source.split("\n"),
+        text = lines[span.line - 1],
+        pad = [1:span.column].fold("") { acc, i -> acc + (if text[i - 1] == "\t" then "\t" else " ") },
+        width = if span.length < 1 then 1 else (if span.column - 1 + span.length > text.size then text.size - span.column + 1 else span.length),
+        carets = [0:(if width < 1 then 1 else width)].fold("") { acc, i -> acc + "^" }
+}

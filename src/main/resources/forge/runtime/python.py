@@ -906,6 +906,10 @@ def spanOf(node):
     """Where node was parsed from, or None if no parser created it."""
     return node._span if isinstance(node, _Node) else None
 
+def _children_of(node):
+    """The children of node in the order of its fields; none for a vertex that is not a node."""
+    return list(node._children()) if isinstance(node, _Node) else []
+
 # ==== parser runtime ===============================================================================
 
 class ParseException(Exception):

@@ -1045,6 +1045,11 @@ inline V new_span(V source, V line, V column, V offset, V length, V text) {
                    {std::move(source), std::move(line), std::move(column), std::move(offset), std::move(length), std::move(text)});
 }
 inline V span_of(const V& v) { return v.tag == V::NODE ? v.as<Node>().span : V(); }
+/** The children of a node in the order of its fields; none for a vertex that is not a node. */
+inline V children_of(const V& v) {
+    if (v.tag != V::NODE || v.as<Node>().kind < 0) return L({});
+    return L(children(v.as<Node>()));
+}
 
 /** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
 inline V new_parse_error(V message, V span, V expected) {

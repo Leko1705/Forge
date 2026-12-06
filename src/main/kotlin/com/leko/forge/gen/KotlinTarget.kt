@@ -908,6 +908,8 @@ object KotlinTarget : Target {
                     when {
                         receiver != null -> postfix(receiver, id(value.target.name))
                         owner is ParserType -> sb.append(id(owner.name)).append(".").append(id(value.target.name))
+                        // the runtime's, not one of the program with the same name
+                        owner == null && value.target.body == null && value.target.name == "childrenOf" -> sb.append("__childrenOf")
                         else -> sb.append(id(value.target.name))
                     }
                     sb.append("(")

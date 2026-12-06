@@ -124,11 +124,15 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
 
     /** The declarations of the analyzed program, collected while its attributes are there. */
     private class Globals(analysis: ForgeAnalysis) {
+        /** A declaration of a module of the standard library (`diag::Diagnostic`): offered only where it is written so. */
+        private fun inStdModule(symbol: Symbol): Boolean =
+            symbol.span?.source == com.leko.forge.parse.STD_SOURCE && com.leko.forge.types.MODULE_SEPARATOR in symbol.name
+
         val symTab = SymTab.instance(analysis.context)
         val typeMap = TypeMap.instance(analysis.context)
-        val types: List<Symbol> = symTab.table.values.filter { it.kind == Kind.TYP && it.span != null && it !is ParserSymbol }
+        val types: List<Symbol> = symTab.table.values.filter { it.kind == Kind.TYP && it.span != null && it !is ParserSymbol && !inStdModule(it) }
         val nodes: List<NodeSymbol> = types.filterIsInstance<NodeSymbol>()
-        val functions: List<FunctionSymbol> = symTab.functions.values.filter { it.receiver == null }
+        val functions: List<FunctionSymbol> = symTab.functions.values.filter { it.receiver == null && !inStdModule(it) }
         val constants: List<ConstSymbol> = symTab.constants.values.toList()
         val ports: List<PortSymbol> = symTab.ports.values.toList()
         val graphs: List<FlowGraphSymbol> = symTab.graphs.values.toList()
@@ -420,7 +424,7 @@ class ForgeCompletion(private val text: String, private val offset: Int, private
 
         val TOP_LEVEL_KEYWORDS = listOf(
             "node", "record", "enum", "fun", "val", "ext", "op", "const", "child", "syn", "inh", "circular", "coll", "contrib",
-            "for", "parser", "rule", "port", "graph", "flow", "import", "mod", "use", "trait",
+            "for", "parser", "rule", "port", "graph", "flow", "import", "mod", "use", "trait", "error", "warning", "info",
         )
         val EXPRESSION_KEYWORDS = listOf("this", "if", "then", "else", "match", "true", "false", "null", "in", "as", "is", "where")
         val FLOW_KEYWORDS = listOf("vertex", "for", "with")

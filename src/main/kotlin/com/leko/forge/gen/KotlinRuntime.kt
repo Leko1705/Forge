@@ -470,6 +470,9 @@ data class ParseError(
 /** Where [node] was parsed from, or `null` if no parser created it. */
 fun spanOf(node: Vertex): Span? = (node as? __Node)?.__span
 
+/** The children of [node] in the order of its fields; none for a vertex that is not a node. */
+fun __childrenOf(node: Vertex): kotlin.collections.List<Vertex> = (node as? __Node)?.__children ?: kotlin.collections.emptyList()
+
 /** The nodes of the tree below [node] (including it), parents before children. */
 fun __preorder(node: __Node): kotlin.collections.List<__Node> {
     val result = kotlin.collections.ArrayList<__Node>()

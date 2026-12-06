@@ -22,6 +22,7 @@ constDef
 | useDecl
 | modDef
 | traitDef
+| diagnosticRule
 )* EOF;
 
 // mod jvm { ... }   -- a module: its declarations are named jvm::Insn outside of it (or Insn after `use jvm`)
@@ -122,6 +123,14 @@ flowStmt
 
 coll: COLL node=IDENT DOT collName=IDENT COLON collType=type ASSIGN init=expression;
 contrib: CONTRIB node=IDENT ARROW receiver=expression DOT collName=IDENT (AS alias=IDENT)? ASSIGN value=expression;
+
+// error Var if this.decl == null: "unknown name '${this.name}'" code "E001"  (also warning, info): a diagnostic of
+// the nodes of a type, reported where the condition holds; collected by diag::diagnosticsOf
+diagnosticRule
+    : {_input.LT(1).getText().equals("error") || _input.LT(1).getText().equals("warning") || _input.LT(1).getText().equals("info")}?
+      severity=IDENT node=IDENT IF cond=expression COLON message=expression
+      ({_input.LT(1).getText().equals("code")}? codeWord=IDENT code=expression)?
+    ;
 
 // parser Lang skip '\s+' keywords 'if' 'while'   /   parser ClassFile binary
 parserDef: PARSER name=IDENT parserOption*;

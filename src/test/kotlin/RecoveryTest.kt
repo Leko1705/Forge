@@ -46,7 +46,24 @@ class RecoveryTest {
         assertEquals(listOf("expected 'b', found 'c'"), result.errors.map { it.message })
     }
 
+    @Test
+    fun diagnosticsResults() {
+        assertEquals(DIAGNOSTICS, forgetest.conformance.diagnostics())
+    }
+
     companion object {
+        val DIAGNOSTICS: List<String> = listOf(
+            "1:1: warning: short name 'a'\nlet a = 1;\n^^^^^^^^^^",
+            "2:1: info: a print\nprint zz;\n^^^^^^^^^",
+            "2:7: error[E001]: unknown name 'zz'\nprint zz;\n      ^^",
+            "3:5: error: expected ident, found '='\nlet = 2;\n    ^",
+            "4:1: warning[W1]: a loop\nwhile 1 do\n^^^^^^^^^^\n  4:7: note: its condition",
+            "5:2: info: a print\n\tprint zz; end\n\t^^^^^^^^^",
+            "5:8: error[E001]: unknown name 'zz'\n\tprint zz; end\n\t      ^^",
+            "1:1: warning[W1]: a loop\n  1:7: note: its condition remove it",
+            "true info: a print,error[E001]: unknown name 'zz'",
+        )
+
         val EXPECTED: List<String> = listOf(
             "bad x,print ?,bad y,print (y+1),while x [bad -,print x] | 1:13+1 expected /\\d+/ or ident, found ';',2:12+1 expected /\\d+/ or ident, found ')',4:1+5 expected '+' or '-' or ';', found 'print',5:16+1 expected ident, found '='",
             "print 1,print 2 | ",

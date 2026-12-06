@@ -82,6 +82,11 @@ line 3: unknown variable 'y'
 
 while `hello.pocket` still prints `42` and `20`.
 
+Collecting messages by hand shows how collection attributes work. For the errors of a real language, the standard
+library has a shorter way, with severities, codes, positions and printing included:
+`error Var if !(this.name in this.env): "unknown variable '${this.name}'"` and `diag::diagnosticsOf(program, [])`;
+see [Diagnostics](../reference/diagnostics.md).
+
 ## The whole program
 
 That's Pocket finished. Here is the complete `pocket.forge`. The parts are in the order they were introduced, but

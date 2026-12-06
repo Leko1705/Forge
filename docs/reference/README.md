@@ -36,7 +36,10 @@ and forwarding.
 [Graphs and flows](graphs.md) describes the graph types and the declarative construction of control flow graphs from
 the tree.
 
-[Parsers](parsers.md) covers text and binary parsers, operators with precedences, and error messages.
+[Parsers](parsers.md) covers text and binary parsers, operators with precedences, error messages and error recovery.
+
+[Diagnostics](diagnostics.md) describes the standard structure of errors and warnings, the `error N if ...` rules that
+report them, and how to collect and print them.
 
 [The standard library](standard-library.md) lists the functions and properties that every program can use.
 

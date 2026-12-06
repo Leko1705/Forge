@@ -188,6 +188,7 @@ class LLIR private constructor(private val context: Context) {
         ctx.coll().forEach { transform(it) }
         ctx.contrib().forEachIndexed { i, it -> transform(it, i) }
         ctx.flowDef().forEach { transform(it) }
+        transformDiagnosticRules(ctx.diagnosticRule())
         ctx.nodeDef().forEach { def -> def.forwarding()?.let { transformForward(it) } }
         ctx.nodeInterfaceImpl().forEach { impl -> impl.forwarding()?.let { transformForward(it) } }
         completeForwards()
@@ -200,6 +201,7 @@ class LLIR private constructor(private val context: Context) {
         val main = MainDeclarations()
         for (f in ctx.function()) if (f.isMain()) f.symbol?.let { main.functions += function(it) }
         for (d in ctx.synDef()) if (d.isMain()) main.attributes += d.attrName.text
+        for (d in ctx.diagnosticRule()) if (d.isMain()) main.attributes += REPORTED
         for (d in ctx.circularDef()) if (d.isMain()) main.attributes += d.attrName.text
         for (d in ctx.nodeDef()) if (d.isMain() && d.forwarding() != null) main.attributes += FORWARD
         for (d in ctx.nodeInterfaceImpl()) if (d.isMain() && d.forwarding() != null) main.attributes += FORWARD
@@ -236,6 +238,7 @@ class LLIR private constructor(private val context: Context) {
             val grammarRule = decl.rules.getOrPut(sym.name) { GrammarRule(sym.name, sym.returnType, isAbstract = false) }
             grammarRule.alternatives += transform(rule, sym.name)
         }
+        markErrorNodes(parsers.values)
 
         val module = LLIRModule(
             ctx.start.tokenSource?.sourceName?.takeIf { it != "<unknown>" },
@@ -249,25 +252,166 @@ class LLIR private constructor(private val context: Context) {
             graphs.values.toList(),
             main,
         )
-        return withoutUnusedStd(module, ctx.function().filter { it.isStd() }.mapNotNull { f -> f.symbol?.let { function(it) } }.toSet())
+        val stdTypes = ctx.record().filter { it.isStd() }.mapNotNull { it.symbol?.name } + ctx.enum_().filter { it.isStd() }.mapNotNull { it.symbol?.name }
+        return withoutUnusedStd(module, ctx.function().filter { it.isStd() }.mapNotNull { f -> f.symbol?.let { function(it) } }.toSet(), stdTypes.toSet())
     }
 
     /**
      * The module without the functions of the standard library that the program does not use, also without
      * `-opt`: everything else is kept as it is.
      */
-    private fun withoutUnusedStd(module: LLIRModule, std: Set<Function>): LLIRModule {
+    private fun withoutUnusedStd(module: LLIRModule, std: Set<Function>, stdTypes: Set<String>): LLIRModule {
         if (std.isEmpty()) return module
         val program = MainDeclarations()
         program.functions += module.functions.filter { it !in std }
+        // the attributes std.forge declares are kept if the program uses them, or gives them equations
         for (n in module.nodes) program.attributes += n.synthetics.keys + n.circulars.keys + n.collections.keys + n.inhEquations.keys
+        program.attributes -= STD_ATTRIBUTES - module.main.attributes
         program.attributes += module.inherited.keys
         program.graphs += module.graphs.map { it.name }
         program.parsers += module.parsers.map { it.name }
         val keep = Options.instance(context).get("-keep").orEmpty().flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
             // a declaration of a module by its qualified name: jvm::ClassFile
             .map { it.replace("::", com.leko.forge.types.MODULE_SEPARATOR) }.toSet()
-        return DeadCodeElimination(keep).apply(module.copy(main = program)).first.copy(main = module.main)
+        val used = DeadCodeElimination(keep).apply(module.copy(main = program)).first.copy(main = module.main)
+        return withoutUnusedTypes(used, stdTypes)
+    }
+
+    /** Without the records and enums of [unlessUsed] (those of std.forge) that nothing in [module] mentions. */
+    private fun withoutUnusedTypes(module: LLIRModule, unlessUsed: Set<String>): LLIRModule {
+        if (unlessUsed.isEmpty()) return module
+        val used = mutableSetOf<String>()
+        fun type(t: Type?) {
+            when (t) {
+                is ComplexType -> { if (used.add(t.name)) t.args.forEach { type(it) } }
+                is ListType -> type(t.elem)
+                is SetType -> type(t.elem)
+                is MapType -> { type(t.key); type(t.value) }
+                is OptionalType -> type(t.elem)
+                is TupleType -> t.elems.forEach { type(it) }
+                is FunctionType -> { t.parameters.forEach { type(it) }; type(t.returnType) }
+                else -> {}
+            }
+        }
+        fun value(v: Value?) = v?.forEachValue { x ->
+            type(x.type)
+            when (x) {
+                is CreateRecord -> used += x.target.name
+                is CreateEnum -> used += x.target.enumName
+                is Cast -> type(x.type)
+                is IsInstanceOf -> type(x.target)
+                else -> {}
+            }
+        }
+        fun grammar(e: GExpr) {
+            when (e) {
+                is GPrimitive -> value(e.argument)
+                is GRepeat -> { value(e.count); grammar(e.expr) }
+                is GPredicate -> grammar(e.expr)
+                is GChoice -> e.alternatives.forEach { grammar(it) }
+                is GSequence -> e.items.forEach { grammar(it.expr) }
+                else -> {}
+            }
+        }
+        for (f in module.functions) { f.parameters.forEach { type(it.type) }; type(f.returnType); type(f.receiver); value(f.body) }
+        for (n in module.nodes) {
+            n.fields.values.forEach { type(it) }
+            n.synthetics.values.forEach { type(it.type); value(it.body) }
+            n.circulars.values.forEach { type(it.type); value(it.init); value(it.body) }
+            n.collections.values.forEach { c -> type(c.type); value(c.init); c.contributions.forEach { value(it.target); value(it.value) } }
+            n.inhEquations.values.forEach { eq -> eq.delegates.forEach { value(it.key); value(it.value); value(it.child) } }
+        }
+        module.inherited.values.forEach { type(it.type); value(it.init) }
+        for (p in module.parsers) for (r in p.rules.values) {
+            type(r.type)
+            for (alt in r.alternatives) for (o in alt.options) { grammar(o.body); value(o.producer); o.labels.forEach { type(it.second) } }
+            for (rec in r.recoveries) { grammar(rec.cond); rec.then?.let { grammar(it) }; value(rec.producer) }
+        }
+        for (r in module.records) if (r.name !in unlessUsed) r.fields.values.forEach { type(it) }
+        for (e in module.enums) if (e.name !in unlessUsed) e.items.forEach { i -> i.fields.values.forEach { type(it) } }
+        // the fields of the types of std.forge that are kept, until nothing new is used
+        do {
+            val before = used.size
+            for (r in module.records) if (r.name in unlessUsed && r.name in used) r.fields.values.forEach { type(it) }
+            for (e in module.enums) if (e.name in unlessUsed && e.name in used) e.items.forEach { i -> i.fields.values.forEach { type(it) } }
+        } while (used.size != before)
+        return LLIRModule(
+            module.sourceName,
+            module.records.filter { it.name !in unlessUsed || it.name in used },
+            module.enums.filter { it.name !in unlessUsed || it.name in used },
+            module.nodes, module.functions, module.inherited, module.parsers, module.ports, module.graphs, module.main,
+        )
+    }
+
+    // ---- diagnostics -------------------------------------------------------------------------
+
+    /** The attributes of std.forge: kept only where the program uses them. */
+    private val STD_ATTRIBUTES = setOf(REPORTED, IS_ERROR_NODE)
+
+    /**
+     * `error N if cond: message code c`: for every node with rules (its own or of the types it implements), the
+     * equation of [REPORTED] is that of the node or of its nearest ancestor that has one, followed by
+     * `if cond then [diag::Diagnostic(severity, c, message, spanOf(this), [], [])] else []` for each rule.
+     */
+    private fun transformDiagnosticRules(rules: List<ForgeParser.DiagnosticRuleContext>) {
+        val byNode = rules.mapNotNull { r -> (attr(r, "node") as? NodeSymbol)?.let { node(it) to r } }
+        if (byNode.isEmpty()) return
+        val diagnosticSym = resolve.resolve(DIAGNOSTIC) as? RecordSymbol ?: return
+        val severity = enum(resolve.resolve(SEVERITY) as? EnumSymbol ?: return)
+        val spanOf = function(resolve.resolve("spanOf") as? FunctionSymbol ?: return)
+        val diagnostic = record(diagnosticSym)
+        val type = ListType(diagnosticSym.type)
+        val fields = diagnosticSym.fields.associate { it.name to it.type }
+        // the equations written by hand, before those made here replace them
+        val written = nodes.values.mapNotNull { n -> n.synthetics[REPORTED]?.takeIf { it.body != null }?.let { n to it } }.toMap()
+        for (node in nodes.values.toList()) {
+            val own = byNode.filter { (n, _) -> n === node || n in node.ancestors() }
+            if (own.isEmpty()) continue
+            var body: Value = nearestReported(node, written)?.body ?: ListLiteral(emptyList(), type)
+            for ((_, rule) in own) {
+                val item = severity.items.first { it.itemName == rule.severity.text.uppercase() }
+                val created = CreateRecord(diagnostic, listOf(
+                    CreateEnum(item, emptyList()),
+                    rule.code?.transform() ?: NullValue,
+                    rule.message.transform(),
+                    Call(spanOf, null, listOf(This(ComplexType(node.name)))),
+                    ListLiteral(emptyList(), fields.getValue("related")),
+                    ListLiteral(emptyList(), fields.getValue("fixes")),
+                ))
+                body = MergeLists(body, IfElse(rule.cond.transform(), ListLiteral(listOf(created), type), ListLiteral(emptyList(), type), type))
+            }
+            val attribute = SynAttribute(node, REPORTED, type)
+            attribute.body = body
+            node.synthetics[REPORTED] = attribute
+        }
+    }
+
+    /** The equation of [REPORTED] [written] for [node] or for its nearest ancestor (breadth first). */
+    private fun nearestReported(node: Node, written: Map<Node, SynAttribute>): SynAttribute? {
+        var level = listOf(node)
+        val seen = mutableSetOf<Node>()
+        while (level.isNotEmpty()) {
+            level.firstNotNullOfOrNull { written[it] }?.let { return it }
+            seen += level
+            level = level.flatMap { it.parents }.filter { it !in seen }.distinct()
+        }
+        return null
+    }
+
+    /** The node types that the producers of `recover` make are error nodes: [IS_ERROR_NODE] is `true` for them. */
+    private fun markErrorNodes(parsers: Collection<ParserDecl>) {
+        fun made(v: Value): List<Node> = when (v) {
+            is CreateNode -> listOf(v.target)
+            is IfElse -> made(v.then) + made(v.alt)
+            is Elvis -> made(v.value) + made(v.alt)
+            else -> emptyList()
+        }
+        val errorNodes = parsers.flatMap { p -> p.rules.values.flatMap { r -> r.recoveries.flatMap { made(it.producer) } } }.distinct()
+        for (node in errorNodes) {
+            val attribute = SynAttribute(node, IS_ERROR_NODE, BoolType)
+            attribute.body = BoolValue(true)
+            node.synthetics[IS_ERROR_NODE] = attribute
+        }
     }
 
     private val ParserRuleContext.anySymbol: Symbol? get() = TreeAttributes.attributes[this]?.get("symbol") as? Symbol

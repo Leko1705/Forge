@@ -854,6 +854,8 @@ pub mod rt {
         new_rec(SPAN_RID, "Span", &SPAN_FIELDS, false, vec![source, line, column, offset, length, text])
     }
     pub fn span_of(v: &V) -> V { match v { V::Node(n) => n.span.borrow().clone(), _ => V::Null } }
+    /** The children of a node in the order of its fields; none for a vertex that is not a node. */
+    pub fn children_of(v: &V) -> V { match v { V::Node(n) if n.kind >= 0 => list(children(n)), _ => list(vec![]) } }
 
     /** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
     pub static PARSE_ERROR_FIELDS: [&str; 3] = ["message", "span", "expected"];

@@ -806,6 +806,8 @@ let span_fields = [| "source"; "line"; "column"; "offset"; "length"; "text" |]
 let new_span source line column offset length text =
   Rec { rid = span_rid; rname = "Span"; fnames = span_fields; fields = [| source; line; column; offset; length; text |]; item = false }
 let span_of v = match v with Node n -> n.span | _ -> Null
+(* the children of a node in the order of its fields; none for a vertex that is not a node *)
+let children_of v = match v with Node n when n.kind >= 0 -> List (Array.of_list (List.map (fun c -> Node c) (children n))) | _ -> List [||]
 
 (* A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. *)
 let parse_error_fields = [| "message"; "span"; "expected" |]

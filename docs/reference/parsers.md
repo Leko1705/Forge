@@ -165,4 +165,4 @@ position yet: they all get the span of the rule.
 
 ---
 
-← [Graphs and flows](graphs.md) · [Language reference](README.md) · Next: [The standard library](standard-library.md) →
+← [Graphs and flows](graphs.md) · [Language reference](README.md) · Next: [Diagnostics](diagnostics.md) →

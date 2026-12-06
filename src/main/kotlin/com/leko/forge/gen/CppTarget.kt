@@ -130,7 +130,7 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
         return out.toString()
     }
 
-    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.body == null && fn.name in setOf("graphOf", "spanOf")
+    private fun isBuiltinFunction(fn: Function) = fn.receiver == null && fn.body == null && fn.name in setOf("graphOf", "spanOf", "childrenOf")
     private fun itemConst(item: EnumItem) = "e_${item.enumName}_${item.itemName}"
     private fun functionId(fn: Function): String = id(s.functionName(fn))
 
@@ -705,6 +705,7 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
             }
             owner == null && fn.body == null && fn.name == "graphOf" -> "rt::graph_from(${args(v.args)})"
             owner == null && fn.body == null && fn.name == "spanOf" -> "rt::span_of(${args(v.args)})"
+            owner == null && fn.body == null && fn.name == "childrenOf" -> "rt::children_of(${args(v.args)})"
             else -> "$q${functionId(fn)}(${args(all)})"
         }
     }

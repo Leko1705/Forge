@@ -397,12 +397,18 @@ const val PARSE_RESULT = "ParseResult"
 /** `Lang.programWithErrors(src)`: parses with `Lang.program`, recovering from syntax errors (`recover`). */
 const val WITH_ERRORS = "WithErrors"
 
+/** The diagnostics of std.forge: `syn Vertex.reported`, the records of `mod diag` and whether a node is an error node. */
+const val REPORTED = "reported"
+const val IS_ERROR_NODE = "isErrorNode"
+const val DIAGNOSTIC = "diag__Diagnostic"
+const val SEVERITY = "diag__Severity"
+
 /**
  * The `ext fun`s of the standard library that the runtimes define as functions of their own, which the targets call
  * by name (`spanOf(node)`, `g.succ(v)`), unlike the other builtins, whose code each target writes where they are used
  * (`str.upper`): the functions without receiver named here, and the methods of [GRAPH].
  */
-val RUNTIME_FUNCTIONS = setOf("graphOf", "spanOf")
+val RUNTIME_FUNCTIONS = setOf("graphOf", "spanOf", "childrenOf")
 
 /** Whether the `ext fun` [name] of the standard library, of [receiver] (`null` for none), is one of [RUNTIME_FUNCTIONS]. */
 fun isRuntimeFunction(receiver: String?, name: String): Boolean =

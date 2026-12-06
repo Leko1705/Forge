@@ -42,6 +42,21 @@ class LanguageCheckTest {
     }
 
     @Test
+    fun diagnosticRules() {
+        val nodes = "node E\nnode V(name: str): E\n"
+        assertOk(nodes + "error V if this.name == \"\": \"empty name\" code \"E1\"\nwarning E if this is V: \"a \" + (this as V).name\ninfo V if true: \"x\"\n" +
+            "fun f(e: E): List<str> = diag::diagnosticsOf(e, []).map { it.format(\"\") }")
+        assertError("node 'W' not found", nodes + "error W if true: \"x\"")
+        assertError("expected type 'bool'", nodes + "error V if this.name: \"x\"")
+        assertError("expected type 'str'", nodes + "error V if true: 1")
+        assertError("expected type 'str'", nodes + "error V if true: \"x\" code 1")
+        // error, warning, info and code are names elsewhere
+        assertOk("fun error(warning: int, code: int): int = warning + code\nfun info(): int = error(1, 2)")
+        // the types of the standard library do not take the names of the program
+        assertOk("record Diagnostic { line: int }\nenum Severity { ERROR }\nfun f(): diag::Severity = diag::Severity.ERROR")
+    }
+
+    @Test
     fun errorRecovery() {
         val grammar = """
             node S

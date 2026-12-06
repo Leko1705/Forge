@@ -801,6 +801,11 @@
     /** Where node was parsed from, or null if no parser created it. */
     public static Span spanOf(Object node) { return node instanceof __Node ? ((__Node) node).__span : null; }
 
+    /** The children of node in the order of its fields; none for a vertex that is not a node. */
+    static java.util.List<Object> __childrenOf(Object node) {
+        return node instanceof __Node ? new java.util.ArrayList<>(((__Node) node).__children()) : new java.util.ArrayList<>();
+    }
+
     // ==== parser runtime ========================================================================
 
     /** A failed parse: where it failed and what would have been accepted there. */
