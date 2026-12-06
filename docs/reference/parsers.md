@@ -41,6 +41,7 @@ arrow is what it matches, and an optional *producer* in braces at the end builds
 | `x?` `x*` `x+` `x[n]`      | optional, any number, at least one, exactly `n` (an expression, which may use earlier labels) |
 | `(a b \| c)`               | grouping and ordered choice: the first alternative that matches                 |
 | `&x` `!x`                  | lookahead: `x` must (or must not) match here; consumes nothing                  |
+| `a ^ b`                    | a pin: after `a`, the sequence is committed; see [Error recovery](#error-recovery) |
 
 Without a producer, a sequence returns its only unlabeled element that has a value, as in `'(' expr ')'`, or the text
 of a single terminal, or the texts of a sequence of terminals.
@@ -82,7 +83,76 @@ A failed parse throws a `ParseException` for the furthest position the parser re
 `offset` and `expected`, and a message such as
 `main.calc:2:11: expected number or ident or '(', found end of input`, or for binary input
 `byte 0: expected 0xCAFE, found 0xCA`. Tokens, which are rules that consist of a single regular expression, are named
-by their rule in these messages.
+by their rule in these messages. What was found is the word at that position, or the character if no word starts
+there.
+
+`Calc.programWithErrors(source)` parses the same input, but recovers from errors where the grammar says how and
+returns them with the tree; see [Error recovery](#error-recovery).
+
+## Error recovery
+
+By default a parser stops at the first syntax error. An editor, or a compiler that reports all errors of a file at
+once, needs a tree for the rest of the input too. Two additions to a grammar say how to get it: *pins* say where a
+rule is committed, and `recover` says what a rule becomes when it fails after its pin.
+
+```
+node BadStmt(message: str, name: str?): Stmt
+node BadExpr(message: str): Expr
+
+rule Mini.stmt: Stmt
+    recover while !(';' | 'end' | 'let' | 'print') then ';'? { BadStmt(error.message, null) }
+rule Mini.stmt: Let -> 'let' ^ name: ident '=' value: expr ';' { Let(name, value) }
+    recover while !(';' | 'end' | 'let' | 'print') then ';'? { BadStmt(error.message, name) }
+rule Mini.stmt: Print -> 'print' ^ value: expr ';' { Print(value) }
+
+rule Mini.expr: Call -> name: ident '\(' ^ args: arguments? '\)' { Call(name, args ?: []) }
+    recover while !('\)' | ';') then '\)'? { BadExpr(error.message) }
+```
+
+**Pins.** `^` in a sequence commits it: once the items before the pin have matched, a mismatch of a later item is an
+error, not a reason to try the next alternative. Above, input that starts with `let` is a `let` statement, whatever
+follows. Only the first `^` of a sequence counts.
+
+**`recover`.** After a rule, `recover while cond then x { producer }` handles the errors of that rule:
+
+1. The parser records the error.
+2. It skips input while `cond` holds. `!(...)` skips up to one of the tokens in parentheses: they are where the next
+   statement, or the end of this one, starts. It skips a word or another character at a time (a byte of binary input).
+3. It parses `then`, if given: here an optional `;`, so that the next statement does not start with it.
+4. It returns the producer's value, the *error node*. The producer sees `error`, a `ParseError`, and the labels of
+   the rule, as optional values, since they may not have been parsed: `name` is a `str?` above.
+
+`recover` on an abstract rule, such as `Mini.stmt` above, handles the errors of all its alternatives. On an
+alternative, it handles those of the alternative and overrides that of the abstract rule; there it can use the
+alternative's labels, if the alternative has one option (no `|` at its top). On a rule with several options, the
+producer sees no labels. The innermost `recover` around an error handles it: above, a broken argument list becomes a
+`BadExpr`, and the `print` statement around it goes on.
+
+Recovery only applies to errors after a pin. A rule that fails without one fails as before, and the parser backtracks:
+`stmt*` ends where no statement starts, as it should. A recovery whose `then` does not match does not apply, and the
+error goes on to the enclosing `recover`. Inside a lookahead (`&x`, `!x`) nothing is recovered.
+
+**Parsing with recovery.** `Calc.programWithErrors(source)` parses with recovery and returns a
+`ParseResult<Program>`: `value`, the tree with its error nodes, and `errors`, the `ParseError`s in the order of the
+input. `value` is `null` if the input could not be recovered, when an error had no `recover` around it.
+Input left after the rule is an error too, and `value` is the tree of what was read. `Calc.program(source)` does not
+recover: it throws a `ParseException` at the first error, after a pin where the error is.
+
+A `ParseError` has a `message` (`expected ';', found 'print'`, without the position), a `span` (where the parser
+found what it did not expect; the `length` and `text` are those of the word or character found) and `expected`, the
+list of what would have matched there.
+
+```
+val result = Mini.programWithErrors(source, "demo.mini")
+for (e in result.errors) println(e)          // demo.mini:3:10: expected ';', found 'print'
+```
+
+The error nodes are ordinary nodes, so the attributes decide what they mean. Usually they mean as little as possible,
+so that an error is reported once:
+
+```
+syn BadStmt.declares: List<str> = if this.name == null then [] else [this.name]   // a broken let still declares x
+```
 
 ## Positions
 

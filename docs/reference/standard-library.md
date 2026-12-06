@@ -52,8 +52,8 @@ its own the same way: functions may call themselves, and only attributes and con
 
 ## What belongs to the language
 
-The operators and the types that the runtimes define, `Graph`, `Edge`, `Vertex` and `Span`, are part of the language
-rather than of std.forge. Their functions are declared in std.forge like all the others (`ext fun graphOf(...)`,
+The operators and the types that the runtimes define, `Graph`, `Edge`, `Vertex`, `Span`, and `ParseError` and
+`ParseResult` (see [Error recovery](parsers.md#error-recovery)), are part of the language rather than of std.forge. Their functions are declared in std.forge like all the others (`ext fun graphOf(...)`,
 `ext fun spanOf(...)`, `ext fun Graph.succ(...)`), so that every function has a declaration in Forge that editors can
 show and go to.
 

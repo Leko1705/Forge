@@ -1,5 +1,6 @@
 package com.leko.forge.gen
 
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.context.Context
 import com.leko.forge.llir.*
 import com.leko.forge.llir.Function
@@ -364,7 +365,7 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
         for (rule in parser.rules.values) {
             operandRule = rule
             if (rule.isAbstract) {
-                line("$p._r_${rule.name} = _AbstractRule(${string(rule.name)})")
+                line("$p._r_${rule.name} = _AbstractRule(${string(rule.name)}${rule.recovery?.let { ", " + recovery(it, emptyMap()) } ?: ""})")
             } else {
                 line("$p._r_${rule.name} = _Rule(${string(rule.name)}, lambda _s: ${alternative(rule.alternatives.single(), null)})")
             }
@@ -391,6 +392,8 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
             val fn = id(rule.name)
             val entry = if (parser.binary) "_parse_binary" else "_parse_text"
             line("$p.$fn = staticmethod(lambda source, sourceName=None: $entry($p._r_${rule.name}, source, $p._skip, $p._keywords, sourceName))")
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            line("$p.${id(rule.name + WITH_ERRORS)} = staticmethod(lambda source, sourceName=None: ${entry}_with_errors($p._r_${rule.name}, source, $p._skip, $p._keywords, sourceName))")
         }
         line()
     }
@@ -399,12 +402,26 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "_s.one_of(${options.joinToString(", ") { "lambda: $it" }})"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "_s.one_of(${options.joinToString(", ") { "lambda: $it" }})"
+        return alt.recovery?.let { "_s.recover(${recovery(it, emptyMap())}, lambda: $choice)" } ?: choice
+    }
+
+    /** `_Recovery(negate, lambda _s: cond, lambda _s: then, lambda _s, error: producer)`; [cells] are the option's labels. */
+    private fun recovery(recovery: GrammarRecovery, cells: Map<String, String>): String {
+        val cond = "lambda _s: ${grammar(recovery.cond, emptyMap())}"
+        val then = recovery.then?.let { "lambda _s: ${grammar(it, emptyMap())}" } ?: "None"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "$it.or_none()") }
+            "lambda _s, $error: ${expr(recovery.producer)}"
+        }
+        return "_Recovery(${if (recovery.negate) "True" else "False"}, $cond, $then, $produce)"
     }
 
     /** Labels are cells, created when the option starts; the producer reads them. */
-    private fun option(option: GrammarOption): String = names.scoped {
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "$cell.get()")
@@ -412,7 +429,8 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
         }
         val labelCells = cells.associate { it.first to it.second }
         val body = grammar(option.body, labelCells)
-        val inner = if (option.producer == null) body else "($body, ${expr(option.producer!!)})[1]"
+        var inner = if (option.producer == null) body else "($body, ${expr(option.producer!!)})[1]"
+        if (recovery != null) inner = "_s.recover(${recovery(recovery, labelCells)}, lambda: $inner)"
         if (cells.isEmpty()) inner
         else "(lambda ${cells.joinToString(", ") { "${it.second}=_Label(${string(it.first)})" }}: $inner)()"
     }
@@ -442,7 +460,7 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
             val items = e.items.joinToString(", ") { item ->
                 "(lambda: ${grammar(item.expr, labels)}, ${item.label?.let { labels.getValue(it) } ?: "None"})"
             }
-            "_s.seq([$items], ${e.valueIndex?.toString() ?: "None"})"
+            "_s.seq([$items], ${e.valueIndex?.toString() ?: "None"}${e.pin?.let { ", $it" } ?: ""})"
         }
     }
 

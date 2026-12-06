@@ -6,6 +6,9 @@ import com.leko.forge.llir.Function
 import com.leko.forge.model.EDGE
 import com.leko.forge.model.GRAPH
 import com.leko.forge.model.SPAN
+import com.leko.forge.model.PARSE_ERROR
+import com.leko.forge.model.PARSE_RESULT
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.model.VERTEX
 import com.leko.forge.types.*
 import com.leko.forge.utils.Options
@@ -77,7 +80,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
     private fun id(name: String) = names.id(name)
     /** Type names: declared types that would hide types of java.lang are renamed. */
     private fun tid(name: String) = when {
-        name == VERTEX || name == GRAPH || name == EDGE || name == SPAN -> name
+        name == VERTEX || name == GRAPH || name == EDGE || name == SPAN || name == PARSE_ERROR || name == PARSE_RESULT -> name
         name in JAVA_LANG || name in JAVA_KEYWORDS -> name + "_"
         else -> name
     }
@@ -481,7 +484,8 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
         for ((b, n) in bitNames) line("        static final __Bits ${n.substringAfter('.')} = new __Bits(${string(b.bits)}, ${string(b.description)});")
         for (rule in parser.rules.values) {
             if (rule.isAbstract) {
-                line("        static final __AbstractRule __r_${rule.name} = new __AbstractRule(${string(rule.name)});")
+                val recovery = rule.recovery?.let { ", " + recovery(it, emptyMap(), inRule = false) } ?: ""
+                line("        static final __AbstractRule __r_${rule.name} = new __AbstractRule(${string(rule.name)}$recovery);")
             } else {
                 line("        static final __Rule __r_${rule.name} = new __Rule(${string(rule.name)}, _s -> ${alternative(rule.alternatives.single(), null)});")
             }
@@ -520,6 +524,16 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
                 line("        public static $type $fn(String source, String sourceName) { return ${result("__parseText(__r_${rule.name}, source, __skip, __keywords, sourceName)")}; }")
                 line("        public static $type $fn(String source) { return $fn(source, null); }")
             }
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            val withErrors = id(rule.name + WITH_ERRORS)
+            if (parser.binary) {
+                line("        public static ParseResult $withErrors(byte[] source, String sourceName) { return __parseBinaryWithErrors(__r_${rule.name}, source, __skip, __keywords, sourceName); }")
+                line("        public static ParseResult $withErrors(byte[] source) { return $withErrors(source, null); }")
+                line("        public static ParseResult $withErrors(java.util.List<Object> source) { return $withErrors(__bytes(source), null); }")
+            } else {
+                line("        public static ParseResult $withErrors(String source, String sourceName) { return __parseTextWithErrors(__r_${rule.name}, source, __skip, __keywords, sourceName); }")
+                line("        public static ParseResult $withErrors(String source) { return $withErrors(source, null); }")
+            }
         }
         line("    }")
         line()
@@ -527,11 +541,29 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "_s.oneOf(${options.joinToString(", ") { "() -> $it" }})"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "_s.oneOf(${options.joinToString(", ") { "() -> $it" }})"
+        return alt.recovery?.let { "_s.recover(${recovery(it, emptyMap(), inRule = true)}, () -> $choice)" } ?: choice
     }
 
-    private fun option(option: GrammarOption): String = names.scoped {
+    /**
+     * `new __Recovery(negate, _s -> cond, _s -> then, (_s, error) -> producer)`; [cells] are the label cells of the
+     * option. Inside a rule, `_s` is already a variable: the lambdas use it and name their parameter otherwise.
+     */
+    private fun recovery(recovery: GrammarRecovery, cells: Map<String, String>, inRule: Boolean): String {
+        val s = if (inRule) names.fresh("_s") else "_s"
+        val cond = "$s -> ${grammar(recovery.cond, emptyMap())}"
+        val then = recovery.then?.let { "$s -> ${grammar(it, emptyMap())}" } ?: "null"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "$it.orNull()") }
+            "($s, $error) -> ${expr(recovery.producer)}"
+        }
+        return "new __Recovery(${recovery.negate}, $cond, $then, $produce)"
+    }
+
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "$cell.get()")
@@ -540,6 +572,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
         val labels = cells.toMap()
         val body = grammar(option.body, labels)
         var result = if (option.producer == null) body else "__then($body, () -> ${expr(option.producer!!)})"
+        if (recovery != null) result = "_s.recover(${recovery(recovery, labels, inRule = true)}, () -> $result)"
         for ((name, cell) in cells.reversed()) result = "__label(${string(name)}, ($cell) -> $result)"
         result
     }
@@ -568,7 +601,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
         is GSequence -> {
             val items = e.items.joinToString(", ") { "() -> ${grammar(it.expr, labels)}" }
             val cells = e.items.joinToString(", ") { it.label?.let { l -> labels.getValue(l) } ?: "null" }
-            "_s.seq(new __Parse[]{$items}, new __Label[]{$cells}, ${e.valueIndex ?: -2})"
+            "_s.seq(new __Parse[]{$items}, new __Label[]{$cells}, ${e.valueIndex ?: -2}, ${e.pin ?: -1})"
         }
     }
 

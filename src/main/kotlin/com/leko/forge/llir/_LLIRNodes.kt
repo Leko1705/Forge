@@ -185,12 +185,36 @@ class ParserDecl(val name: String, val binary: Boolean, val skip: String?, val k
  */
 class GrammarRule(val name: String, val type: Type, val isAbstract: Boolean) {
     val alternatives: MutableList<GrammarAlternative> = mutableListOf()
+
+    /** Of an abstract rule: what it becomes when one of its alternatives fails after a pin. */
+    var recovery: GrammarRecovery? = null
+
+    /** The recoveries of the rule and of its alternatives. */
+    val recoveries: List<GrammarRecovery> get() = listOfNotNull(recovery) + alternatives.mapNotNull { it.recovery }
 }
 
 enum class OperatorKind { PREFIX, INFIX_LEFT, INFIX_RIGHT, POSTFIX }
 
 /** `rule P.r: T [@op(precedence)] -> option | option` */
-class GrammarAlternative(val operator: OperatorKind?, val precedence: Int, val options: List<GrammarOption>)
+class GrammarAlternative(
+    val operator: OperatorKind?,
+    val precedence: Int,
+    val options: List<GrammarOption>,
+    val recovery: GrammarRecovery? = null,
+)
+
+/**
+ * `recover while !cond then then { producer }`: after a mismatch behind a pin, the parser records the error, skips
+ * input while [cond] matches (does not match, if [negate]), parses [then] and returns the [producer]'s value. The
+ * producer sees `error` and the [labels] of the option, as optional values.
+ */
+class GrammarRecovery(
+    val cond: GExpr,
+    val negate: Boolean,
+    val then: GExpr?,
+    val producer: Value,
+    val labels: List<Pair<String, Type>>,
+)
 
 /** `body { producer }`; [labels] are the names bound in [body]. */
 class GrammarOption(val body: GExpr, val producer: Value?, val labels: List<Pair<String, Type>>)
@@ -226,7 +250,10 @@ data class GChoice(val alternatives: List<GExpr>) : GExpr
  * A sequence. Its value is the item at [valueIndex], or with [valueIndex] -1 the list of all items
  * (terminals), or `null` for none (a producer gives the value).
  */
-data class GSequence(val items: List<GItem>, val valueIndex: Int?) : GExpr
+data class GSequence(val items: List<GItem>, val valueIndex: Int?, val pin: Int? = null) : GExpr {
+    /** Whether the item at [index] is after the pin (`^`): a mismatch of it is an error. */
+    fun pinned(index: Int): Boolean = pin != null && index >= pin
+}
 
 data class GItem(val label: String?, val expr: GExpr)
 

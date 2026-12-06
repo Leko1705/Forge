@@ -1,5 +1,6 @@
 package com.leko.forge.gen
 
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.context.Context
 import com.leko.forge.llir.Function
 import com.leko.forge.llir.*
@@ -421,7 +422,13 @@ object KotlinTarget : Target {
         private fun generateParser(parser: ParserDecl) {
             terminals.clear()
             bitPatterns.clear()
-            for (rule in parser.rules.values) for (alt in rule.alternatives) for (option in alt.options) collectConstants(option.body)
+            for (rule in parser.rules.values) {
+                for (alt in rule.alternatives) for (option in alt.options) collectConstants(option.body)
+                for (recovery in rule.recoveries) {
+                    collectConstants(recovery.cond)
+                    recovery.then?.let { collectConstants(it) }
+                }
+            }
 
             sb.appendLine("// parser ${parser.name}")
             sb.appendLine("object ${id(parser.name)} {")
@@ -439,7 +446,12 @@ object KotlinTarget : Target {
                 val type = typeRepr(rule.type)
                 currentRule = rule
                 if (rule.isAbstract) {
-                    sb.appendLine("${INDENT}val __r_${rule.name}: __AbstractRule<$type> = __AbstractRule(${string(rule.name)})")
+                    sb.append("${INDENT}val __r_${rule.name}: __AbstractRule<$type> = __AbstractRule(${string(rule.name)}")
+                    rule.recovery?.let {
+                        sb.append(", ")
+                        recovery(it, type)
+                    }
+                    sb.appendLine(")")
                 } else {
                     sb.append("${INDENT}val __r_${rule.name}: __Rule<$type> = __Rule(${string(rule.name)}) { ")
                     alternative(rule.alternatives.single())
@@ -480,6 +492,16 @@ object KotlinTarget : Target {
                 } else {
                     sb.appendLine("${INDENT}fun $name(source: kotlin.String, sourceName: kotlin.String? = null): $type = __parseText(__r_${rule.name}, source, __skip, __keywords, sourceName)")
                 }
+                run {
+                    val withErrors = id(rule.name + WITH_ERRORS)
+                    sb.appendLine("$INDENT/** Parses all of [source] as ${rule.name}, recovering from syntax errors where the grammar says how (`recover`). */")
+                    if (parser.binary) {
+                        sb.appendLine("${INDENT}fun $withErrors(source: kotlin.ByteArray, sourceName: kotlin.String? = null): ParseResult<$type> = __parseBinaryWithErrors(__r_${rule.name}, source, __skip, __keywords, sourceName)")
+                        sb.appendLine("${INDENT}fun $withErrors(source: kotlin.collections.List<kotlin.Int>, sourceName: kotlin.String? = null): ParseResult<$type> = $withErrors(kotlin.ByteArray(source.size) { source[it].toByte() }, sourceName)")
+                    } else {
+                        sb.appendLine("${INDENT}fun $withErrors(source: kotlin.String, sourceName: kotlin.String? = null): ParseResult<$type> = __parseTextWithErrors(__r_${rule.name}, source, __skip, __keywords, sourceName)")
+                    }
+                }
             }
             sb.appendLine("}")
             sb.appendLine()
@@ -501,21 +523,45 @@ object KotlinTarget : Target {
         private fun alternative(alt: GrammarAlternative) {
             val single = alt.options.singleOrNull()
             if (single != null) {
-                option(single)
+                option(single, alt.recovery)
                 return
+            }
+            alt.recovery?.let {
+                sb.append("__recover(")
+                recovery(it, typeRepr(currentRule!!.type))
+                sb.append(") { ")
             }
             sb.append("__oneOf(")
             alt.options.forEachIndexed { i, option ->
                 if (i > 0) sb.append(", ")
                 sb.append("{ ")
-                option(option)
+                option(option, null)
                 sb.append(" }")
             }
             sb.append(")")
+            if (alt.recovery != null) sb.append(" }")
         }
 
-        /** `run { <labels>; val v = <body>; <producer or v> }` */
-        private fun option(option: GrammarOption) {
+        /**
+         * `__Recovery(negate, { cond }, { then }, { error -> producer })`: the labels of the option being generated
+         * are read as optional values.
+         */
+        private fun recovery(recovery: GrammarRecovery, type: String) {
+            sb.append("__Recovery<$type>(${recovery.negate}, ")
+            lambda(recovery.cond)
+            sb.append(", ")
+            recovery.then?.let { lambda(it) } ?: sb.append("null")
+            sb.append(", { error: ParseError -> ")
+            for ((name, labelType) in recovery.labels) {
+                val slot = labelSlots[name] ?: continue
+                sb.append("val ${id(name)}: ${typeRepr(labelType)} = $slot.orNull(); ")
+            }
+            value(recovery.producer)
+            sb.append(" })")
+        }
+
+        /** `run { <labels>; val v = <body>; <producer or v> }`, in `__recover(...) { }` with a [recovery]. */
+        private fun option(option: GrammarOption, recovery: GrammarRecovery?) {
             val outer = labelSlots
             val n = labels++
             labelSlots = option.labels.associate { (name, _) -> name to "__l${n}_$name" }
@@ -523,6 +569,11 @@ object KotlinTarget : Target {
             for ((name, type) in option.labels) {
                 val slot = labelSlots.getValue(name)
                 sb.append("val $slot = __Label<${typeRepr(type)}>(${string(name)}); val ${id(name)}: ${typeRepr(type)} by $slot; ")
+            }
+            if (recovery != null) {
+                sb.append("__recover(")
+                recovery(recovery, typeRepr(currentRule!!.type))
+                sb.append(") { ")
             }
             val producer = option.producer
             if (producer == null) {
@@ -532,6 +583,7 @@ object KotlinTarget : Target {
                 sb.append("; ")
                 value(producer)
             }
+            if (recovery != null) sb.append(" }")
             sb.append(" }")
             labelSlots = outer
         }
@@ -587,7 +639,12 @@ object KotlinTarget : Target {
                     sb.append("run { ")
                     e.items.forEachIndexed { i, item ->
                         sb.append("val __i${n}_$i = ")
-                        grammar(item.expr)
+                        if (e.pinned(i)) {
+                            sb.append("__pinned ")
+                            lambda(item.expr)
+                        } else {
+                            grammar(item.expr)
+                        }
                         sb.append("; ")
                         item.label?.let { sb.append("${labelSlots.getValue(it)}.set(__i${n}_$i); ") }
                     }

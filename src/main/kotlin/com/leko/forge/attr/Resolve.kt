@@ -10,6 +10,9 @@ import com.leko.forge.model.FlowGraphSymbol
 import com.leko.forge.model.Kind
 import com.leko.forge.model.NodeSymbol
 import com.leko.forge.model.ParserSymbol
+import com.leko.forge.model.ParserRuleSymbol
+import com.leko.forge.model.ParserRuleWithErrorsSymbol
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.model.RecordSymbol
 import com.leko.forge.model.Symbol
 import com.leko.forge.model.VarSymbol
@@ -187,8 +190,10 @@ class Resolve private constructor(context: Context) {
         if (sym is ParserSymbol) {
             if (receiverKind != Kind.TYP) return null
             if (memberKind != Kind.MTH) return null
-            return typeMap.parserRuleDefs[sym]?.firstOrNull { it.name == member }
-                ?: typeMap.parserRuleImpls[sym]?.firstOrNull { it.name == member }
+            fun rule(name: String): ParserRuleSymbol? = typeMap.parserRuleDefs[sym]?.firstOrNull { it.name == name }
+                ?: typeMap.parserRuleImpls[sym]?.firstOrNull { it.name == name }
+            return rule(member)
+                ?: member.takeIf { it.endsWith(WITH_ERRORS) }?.let { rule(it.removeSuffix(WITH_ERRORS)) }?.let { ParserRuleWithErrorsSymbol(it) }
         }
         return null
     }

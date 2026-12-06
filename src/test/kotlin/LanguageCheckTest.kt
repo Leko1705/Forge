@@ -42,6 +42,36 @@ class LanguageCheckTest {
     }
 
     @Test
+    fun errorRecovery() {
+        val grammar = """
+            node S
+            node Let(name: str): S
+            node Bad(message: str, name: str?): S
+            parser P
+            rule P.stmt: S
+            rule P.ident: str -> '[a-z]+'
+        """.trimIndent()
+        // the labels of the alternative are optional in its recovery; error is a ParseError
+        assertOk(grammar + "\nrule P.stmt: Let -> 'let' ^ name: ident ';' { Let(name) }\n" +
+            "    recover while !';' then ';'? { Bad(error.message + error.span.text + error.expected[0], name) }")
+        assertError("expected type 'str' but got str?", grammar + "\nrule P.stmt: Let -> 'let' ^ name: ident ';' { Let(name) }\n" +
+            "    recover while !';' { Bad(name, null) }")
+        // the error node is one of the rule, not of the alternative
+        assertError("expected type 'S' but got int", grammar + "\nrule P.stmt: Let -> 'let' ^ name: ident ';' { Let(name) }\n" +
+            "    recover while !';' { 1 }")
+        // on an abstract rule there are no labels
+        assertError("can not find 'name'", "node S\nnode Bad(name: str?): S\nparser P\nrule P.stmt: S\n" +
+            "    recover while !';' { Bad(name) }\nrule P.stmt: S -> 'x' ^ name: '[a-z]+' { Bad(name) }")
+        assertError("not found", grammar + "\nrule P.stmt: Let -> 'let' ^ name: ident { Let(name) } recover while !nothing { Bad(\"\", null) }")
+        // Lang.ruleWithErrors(src) is a ParseResult of the rule's type
+        assertOk(grammar + "\nrule P.stmt: Let -> 'let' name: ident { Let(name) }\n" +
+            "fun f(src: str): List<str> = P.stmtWithErrors(src).errors.map { it.message } ++ [if P.stmtWithErrors(src).value is Let then \"let\" else \"\"]")
+        assertError("expected type 'int'", grammar + "\nfun f(src: str): int = P.stmtWithErrors(src).value")
+        // recover and while are names elsewhere
+        assertOk("fun recover(while: int): int = while")
+    }
+
+    @Test
     fun functionsAsValues() {
         assertOk("fun twice(f: (int) -> int, x: int): int = f(f(x))\nfun g(): int = twice({ x -> x + 1 }, 1)")
         assertOk("fun inc(x: int): int = x + 1\nfun g(): (int) -> int = inc")

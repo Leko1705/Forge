@@ -1,5 +1,6 @@
 package com.leko.forge.gen
 
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.context.Context
 import com.leko.forge.llir.*
 import com.leko.forge.llir.Function
@@ -69,7 +70,7 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
             line()
         }
         line(runtimeResource("javascript.js"))
-        exports += listOf("ForgeError", "ParseException", "Graph", "Edge", "Span", "Vertex", "graphOf", "spanOf")
+        exports += listOf("ForgeError", "ParseException", "ParseError", "ParseResult", "Graph", "Edge", "Span", "Vertex", "graphOf", "spanOf")
         generateTypes()
         generateAttributes()
         module.functions.forEach { generateFunction(it) }
@@ -403,7 +404,7 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
         for (rule in parser.rules.values) {
             val r = ruleRef(rule.name)
             if (rule.isAbstract) {
-                line("const $r = new \$AbstractRule(${string(rule.name)});")
+                line("const $r = new \$AbstractRule(${string(rule.name)}${rule.recovery?.let { ", " + recovery(it, emptyMap()) } ?: ""});")
             } else {
                 line("const $r = new \$Rule(${string(rule.name)}, \$s => ${alternative(rule.alternatives.single(), null)});")
             }
@@ -428,6 +429,8 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
         for (rule in parser.rules.values) {
             val entry = if (parser.binary) "\$parseBinary" else "\$parseText"
             line("\$def($p, ${string(rule.name)}, (source, sourceName = null) => $entry(${ruleRef(rule.name)}, source, \$${parser.name}_skip, \$${parser.name}_keywords, sourceName));")
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            line("\$def($p, ${string(rule.name + WITH_ERRORS)}, (source, sourceName = null) => ${entry}WithErrors(${ruleRef(rule.name)}, source, \$${parser.name}_skip, \$${parser.name}_keywords, sourceName));")
         }
         line()
         exports += p
@@ -439,12 +442,26 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "\$s.oneOf(${options.joinToString(", ") { "() => $it" }})"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "\$s.oneOf(${options.joinToString(", ") { "() => $it" }})"
+        return alt.recovery?.let { "\$s.recover(${recovery(it, emptyMap())}, () => $choice)" } ?: choice
+    }
+
+    /** `new $Recovery(negate, $s => cond, $s => then, ($s, error) => producer)`; [cells] are the option's labels. */
+    private fun recovery(recovery: GrammarRecovery, cells: Map<String, String>): String {
+        val cond = "\$s => ${grammar(recovery.cond, emptyMap())}"
+        val then = recovery.then?.let { "\$s => ${grammar(it, emptyMap())}" } ?: "null"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "$it.orNull()") }
+            "(\$s, $error) => ${expr(recovery.producer)}"
+        }
+        return "new \$Recovery(${recovery.negate}, $cond, $then, $produce)"
     }
 
     /** Labels are cells, created when the option starts; the producer reads them. */
-    private fun option(option: GrammarOption): String = names.scoped {
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "$cell.get()")
@@ -452,7 +469,8 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
         }
         val labelCells = cells.toMap()
         val body = grammar(option.body, labelCells)
-        val inner = if (option.producer == null) body else "($body, ${expr(option.producer!!)})"
+        var inner = if (option.producer == null) body else "($body, ${expr(option.producer!!)})"
+        if (recovery != null) inner = "\$s.recover(${recovery(recovery, labelCells)}, () => $inner)"
         if (cells.isEmpty()) inner
         else "((${cells.joinToString(", ") { "${it.second} = new \$Label(${string(it.first)})" }}) => $inner)()"
     }
@@ -482,7 +500,7 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
             val items = e.items.joinToString(", ") { item ->
                 "[() => ${grammar(item.expr, labels)}, ${item.label?.let { labels.getValue(it) } ?: "null"}]"
             }
-            "\$s.seq([$items], ${e.valueIndex?.toString() ?: "null"})"
+            "\$s.seq([$items], ${e.valueIndex?.toString() ?: "null"}${e.pin?.let { ", $it" } ?: ""})"
         }
     }
 

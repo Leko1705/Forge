@@ -882,6 +882,26 @@ class Span(_Record):
         return ("" if self.source is None else self.source + ":") + str(self.line) + ":" + str(self.column)
     __repr__ = __str__
 
+class ParseError(_Record):
+    """A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position."""
+    __slots__ = ("message", "span", "expected")
+    _fields = ("message", "span", "expected")
+    _name = "ParseError"
+    def __init__(self, message, span, expected):
+        self.message = message
+        self.span = span
+        self.expected = expected
+    def __str__(self):
+        return str(self.span) + ": " + self.message
+    __repr__ = __str__
+
+class ParseResult:
+    """What Lang.ruleWithErrors(src) returns: the tree with error nodes (None if the input could not be recovered), the errors."""
+    __slots__ = ("value", "errors")
+    def __init__(self, value, errors):
+        self.value = value
+        self.errors = errors
+
 def spanOf(node):
     """Where node was parsed from, or None if no parser created it."""
     return node._span if isinstance(node, _Node) else None
@@ -904,6 +924,21 @@ class _Mismatch(Exception):
 
 _MISMATCH = _Mismatch()
 
+class _Committed(Exception):
+    """A mismatch after a pin: no alternative is tried, the innermost recover handles it."""
+    pass
+
+_COMMITTED = _Committed()
+
+class _Recovery:
+    """recover while cond then then { produce }: see _ParseScope.recover."""
+    __slots__ = ("negate", "cond", "then", "produce")
+    def __init__(self, negate, cond, then, produce):
+        self.negate = negate
+        self.cond = cond
+        self.then = then
+        self.produce = produce
+
 class _Rule:
     def __init__(self, name, body=None):
         self.name = name
@@ -913,8 +948,9 @@ class _Rule:
 
 class _AbstractRule(_Rule):
     """A rule made of alternatives and operators with precedence and associativity."""
-    def __init__(self, name):
+    def __init__(self, name, recovery=None):
         _Rule.__init__(self, name)
+        self.recovery = recovery
         self.alternatives = []   # (precedence, operand precedence or None, parse)
         self.operators = []      # (precedence, operand precedence, extend)
     def on(self, parse):
@@ -928,7 +964,9 @@ class _AbstractRule(_Rule):
     def postfix(self, precedence, extend):
         self.operators.append((precedence, precedence, extend))
     def run(self, scope, precedence):
-        return scope.climb(self, precedence)
+        if self.recovery is None:
+            return scope.climb(self, precedence)
+        return scope.recover(self.recovery, lambda: scope.climb(self, precedence))
 
 class _Terminal:
     """A regular expression. Literals must not end inside a word (fun does not match funny)."""
@@ -957,6 +995,9 @@ class _Label:
         if not self.is_set:
             raise ForgeError("label '" + self.name + "' was not matched")
         return self.value
+    def or_none(self):
+        """The value, or None if the label was not matched (in a recovery)."""
+        return self.value if self.is_set else None
 
 def _word_char(c):
     return c.isalnum() or c == "_"
@@ -965,12 +1006,13 @@ class _Frame:
     __slots__ = ()
 
 class _Memo:
-    __slots__ = ("ok", "value", "end", "head")
+    __slots__ = ("ok", "value", "end", "head", "errors")
     def __init__(self, ok, value, end, head):
         self.ok = ok
         self.value = value
         self.end = end
         self.head = head
+        self.errors = ()   # the errors recovered from while parsing value: replayed when the result is reused
 
 class _ParseScope:
     def __init__(self, text, data, skip, keywords, source):
@@ -989,6 +1031,10 @@ class _ParseScope:
         self.furthest = -1
         self.expected = []
         self.operators = []
+        self.recovering = False   # whether recover applies: in Lang.ruleWithErrors(src)
+        self.lookahead = 0        # inside lookaheads nothing is recovered
+        self.pending = None       # the error of the committed mismatch being thrown
+        self.errors = []          # the errors recovered from, in the order of the input
 
     # ---- text
 
@@ -1087,22 +1133,28 @@ class _ParseScope:
             self.expected.append(expected)
         raise _MISMATCH
 
+    def backtrack(self, start, error_count):
+        """Back to start, forgetting the errors after the first error_count."""
+        self.pos = start
+        if len(self.errors) > error_count:
+            del self.errors[error_count:]
+
     def optional(self, body):
-        start = self.pos
+        start, error_count = self.pos, len(self.errors)
         try:
             return body()
         except _Mismatch:
-            self.pos = start
+            self.backtrack(start, error_count)
             return None
 
     def many(self, body):
         result = []
         while True:
-            start = self.pos
+            start, error_count = self.pos, len(self.errors)
             try:
                 result.append(body())
             except _Mismatch:
-                self.pos = start
+                self.backtrack(start, error_count)
                 return result
             if self.pos == start:
                 return result
@@ -1115,40 +1167,89 @@ class _ParseScope:
         return [body() for _ in range(count)]
 
     def and_(self, body):
-        start = self.pos
-        try:
-            body()
-        finally:
-            self.pos = start
+        if not self.looking_at(body):
+            raise _MISMATCH
         return None
 
     def not_(self, description, body):
-        start = self.pos
-        try:
-            body()
-            matched = True
-        except _Mismatch:
-            matched = False
-        finally:
-            self.pos = start
-        if matched:
+        if self.looking_at(body):
             self.fail("not " + description)
         return None
 
+    def looking_at(self, body):
+        """Whether body matches here; consumes nothing, recovers nothing."""
+        start, error_count = self.pos, len(self.errors)
+        self.lookahead += 1
+        try:
+            body()
+            return True
+        except (_Mismatch, _Committed):
+            return False
+        finally:
+            self.lookahead -= 1
+            self.backtrack(start, error_count)
+
     def one_of(self, *alternatives):
-        start = self.pos
+        start, error_count = self.pos, len(self.errors)
         for alternative in alternatives:
             try:
                 return alternative()
             except _Mismatch:
-                self.pos = start
+                self.backtrack(start, error_count)
         raise _MISMATCH
 
-    def seq(self, items, value_index):
-        """A sequence: the parsers run in order; items are (parse, label or None)."""
+    def pinned(self, body):
+        """An item after a pin: its mismatch is committed, an error."""
+        try:
+            return body()
+        except _Mismatch:
+            self.pending = self.current_error()
+            raise _COMMITTED
+
+    def recover(self, recovery, body):
+        """Parses body; on a committed mismatch in it (when recovering), records the error, skips input while the
+        condition of the recovery holds, parses its then and returns what it produces."""
+        try:
+            return body()
+        except _Committed:
+            if not self.recovering or self.lookahead > 0 or self.pending is None:
+                raise
+            error = self.pending
+            at, error_count = self.pos, len(self.errors)
+            self.errors.append(error)
+            self.furthest = -1
+            self.expected = []
+            while self.pos < self.size and self.looking_at(lambda: recovery.cond(self)) != recovery.negate:
+                self.skip_unit()
+            if recovery.then is not None:
+                try:
+                    recovery.then(self)
+                except _Mismatch:
+                    self.backtrack(at, error_count)
+                    self.pending = error
+                    raise _COMMITTED
+            self.pending = None
+            return recovery.produce(self, error)
+
+    def skip_unit(self):
+        """Skips what a recovery skips at once: a word, or another character (a byte of binary input)."""
+        self.skip_ignored()
+        if self.pos >= self.size:
+            return
+        if self.data is not None:
+            self.pos = (self.pos // 8 + 1) * 8
+            return
+        if _word_char(self.text[self.pos]):
+            while self.pos < len(self.text) and _word_char(self.text[self.pos]):
+                self.pos += 1
+        else:
+            self.pos += 1
+
+    def seq(self, items, value_index, pin=None):
+        """A sequence: the parsers run in order; items are (parse, label or None); those from pin on are pinned."""
         values = []
-        for parse, label in items:
-            v = parse()
+        for i, (parse, label) in enumerate(items):
+            v = self.pinned(parse) if pin is not None and i >= pin else parse()
             if label is not None:
                 label.set(v)
             values.append(v)
@@ -1174,7 +1275,7 @@ class _ParseScope:
             self.operators.pop()
 
     def climb(self, rule, min_precedence):
-        start = self.pos
+        start, error_count = self.pos, len(self.errors)
         left = _MISSING
         for _, operand_precedence, parse in rule.alternatives:
             try:
@@ -1182,7 +1283,7 @@ class _ParseScope:
                 self.record(left, start, self.pos)
                 break
             except _Mismatch:
-                self.pos = start
+                self.backtrack(start, error_count)
         if left is _MISSING:
             if not rule.alternatives:
                 raise ForgeError("abstract rule '" + rule.name + "' has no alternatives")
@@ -1192,7 +1293,7 @@ class _ParseScope:
             for precedence, operand_precedence, extend in rule.operators:
                 if precedence < min_precedence:
                     continue
-                before = self.pos
+                before, errors_before = self.pos, len(self.errors)
                 try:
                     current = left
                     extended = self.in_operator(rule, operand_precedence, lambda: extend(self, current))
@@ -1203,7 +1304,7 @@ class _ParseScope:
                     extended_any = True
                     break
                 except _Mismatch:
-                    self.pos = before
+                    self.backtrack(before, errors_before)
             if not extended_any:
                 return left
 
@@ -1223,26 +1324,34 @@ class _ParseScope:
             if not m.ok:
                 raise _MISMATCH
             self.pos = m.end
+            self.errors.extend(m.errors)
             return m.value
         frame = _Frame()
         m = _Memo(False, None, start, frame)
         self.memo[key] = m
         self.stack.append(frame)
         self.operators.append(None)
+        error_count = len(self.errors)
         try:
-            self.attempt(rule, precedence, start, m)
+            self.attempt(rule, precedence, start, m, error_count)
             if frame in self.left_recursive:
                 while m.ok:
-                    value, end = m.value, m.end
-                    if not self.attempt(rule, precedence, start, m) or m.end <= end:
-                        m.ok, m.value, m.end = True, value, end
+                    value, end, grown = m.value, m.end, m.errors
+                    if not self.attempt(rule, precedence, start, m, error_count) or m.end <= end:
+                        m.ok, m.value, m.end, m.errors = True, value, end, grown
+                        self.backtrack(start, error_count)
+                        self.errors.extend(grown)
                         break
+        except _Committed:
+            # not memoized: the next attempt here fails the same way, and reports the error again
+            self.memo.pop(key, None)
+            raise
         finally:
             self.operators.pop()
             self.stack.pop()
             m.head = None
             if frame in self.involved:
-                del self.memo[key]
+                self.memo.pop(key, None)
             self.left_recursive.discard(frame)
             self.involved.discard(frame)
         if not m.ok:
@@ -1252,14 +1361,16 @@ class _ParseScope:
         self.record(m.value, start, m.end)
         return m.value
 
-    def attempt(self, rule, precedence, start, into):
-        self.pos = start
+    def attempt(self, rule, precedence, start, into, error_count):
+        self.backtrack(start, error_count)
         try:
             into.value = rule.run(self, precedence)
             into.end = self.pos
             into.ok = True
+            into.errors = tuple(self.errors[error_count:])
         except _Mismatch:
             into.ok = False
+            self.backtrack(start, error_count)
         return into.ok
 
     def record(self, value, start, end):
@@ -1295,38 +1406,86 @@ class _ParseScope:
     def parse_all(self, rule):
         try:
             result = self.apply(rule)
-            self.skip_ignored()
-            if self.pos == self.size:
+            if self.at_end():
                 return result
-            if self.pos > self.furthest:
-                self.furthest = self.pos
-                self.expected = []
-            if self.pos == self.furthest and "end of input" not in self.expected:
-                self.expected.append("end of input")
         except _Mismatch:
             pass
-        raise self.error()
+        except _Committed:
+            raise self.exception(self.pending)
+        raise self.exception(self.current_error())
 
-    def error(self):
+    def parse_all_with_errors(self, rule):
+        """Parses all input with rule, recovering from errors where the grammar says how."""
+        self.recovering = True
+        try:
+            value = self.apply(rule)
+            if not self.at_end():
+                self.errors.append(self.current_error())
+        except _Mismatch:
+            self.errors.append(self.current_error())
+            value = None
+        except _Committed:
+            self.errors.append(self.pending)
+            value = None
+        return ParseResult(value, list(self.errors))
+
+    def at_end(self):
+        """Whether all input was read (after ignored text); otherwise, the end of input is expected here."""
+        self.skip_ignored()
+        if self.pos == self.size:
+            return True
+        if self.pos > self.furthest:
+            self.furthest = self.pos
+            self.expected = []
+        if self.pos == self.furthest and "end of input" not in self.expected:
+            self.expected.append("end of input")
+        return False
+
+    def current_error(self):
+        """The error at the furthest position reached: what was expected there and what was found."""
         at = max(self.furthest, 0)
         described = " or ".join(self.expected)
-        prefix = "" if self.source is None else self.source + ":"
         if self.data is None:
-            found = "'" + self.text[at] + "'" if at < len(self.text) else "end of input"
-            line = self.line_of(at)
-            column = self.column_of(at)
-            return ParseException(prefix + str(line) + ":" + str(column) + ": expected " + described + ", found " + found,
-                                  at, line, column, list(self.expected), self.source)
+            # what was found: a word, or a character
+            length = 1 if at < len(self.text) else 0
+            if length == 1 and _word_char(self.text[at]):
+                while at + length < len(self.text) and _word_char(self.text[at + length]):
+                    length += 1
+            found = "'" + self.text[at:at + length] + "'" if length > 0 else "end of input"
+            span = Span(self.source, self.line_of(at), self.column_of(at), at, length, self.text[at:at + length])
+            return ParseError("expected " + described + ", found " + found, span, list(self.expected))
+        byte = at // 8
+        found = "0x%02X" % self.data[byte] if byte < len(self.data) else "end of input"
+        return ParseError("expected " + described + ", found " + found, Span(self.source, 0, 0, at, 0, ""), list(self.expected))
+
+    def exception(self, error):
+        prefix = "" if self.source is None else self.source + ":"
+        span = error.span
+        if self.data is None:
+            return ParseException(prefix + str(span.line) + ":" + str(span.column) + ": " + error.message,
+                                  span.offset, span.line, span.column, list(error.expected), self.source)
+        at = span.offset
         byte, bit = at // 8, at % 8
         where = "byte " + str(byte) if bit == 0 else "byte " + str(byte) + ", bit " + str(bit)
-        found = "0x%02X" % self.data[byte] if byte < len(self.data) else "end of input"
-        return ParseException(prefix + where + ": expected " + described + ", found " + found, at, 0, 0, list(self.expected), self.source)
+        return ParseException(prefix + where + ": " + error.message, at, 0, 0, list(error.expected), self.source)
+
+def _text_scope(text, skip, keywords, source):
+    return _ParseScope(text, None, skip, keywords, source)
+
+def _binary_scope(data, skip, keywords, source):
+    data = bytes(b & 0xFF for b in data)
+    return _ParseScope(data.decode("latin-1"), data, skip, keywords, source)
 
 def _parse_text(rule, text, skip, keywords, source):
-    return _ParseScope(text, None, skip, keywords, source).parse_all(rule)
+    return _text_scope(text, skip, keywords, source).parse_all(rule)
 
 def _parse_binary(rule, data, skip, keywords, source):
-    data = bytes(b & 0xFF for b in data)
-    return _ParseScope(data.decode("latin-1"), data, skip, keywords, source).parse_all(rule)
+    return _binary_scope(data, skip, keywords, source).parse_all(rule)
+
+def _parse_text_with_errors(rule, text, skip, keywords, source):
+    return _text_scope(text, skip, keywords, source).parse_all_with_errors(rule)
+
+def _parse_binary_with_errors(rule, data, skip, keywords, source):
+    return _binary_scope(data, skip, keywords, source).parse_all_with_errors(rule)
 
 # ==== end of Forge runtime =========================================================================

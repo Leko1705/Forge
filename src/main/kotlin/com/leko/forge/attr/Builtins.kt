@@ -11,6 +11,8 @@ import com.leko.forge.types.*
  * - `Edge(from: Vertex, to: Vertex, label: str?)`: a record
  * - `Graph`: a directed graph with the fields `entry`, `vertices`, `edges` and `root`
  * - `Span(source, line, column, offset, length, text)`: where a parser read a node
+ * - `ParseError(message, span, expected)`: a syntax error a parser recovered from (`recover`)
+ * - `ParseResult<T>(value, errors)`: what `Lang.ruleWithErrors(src)` returns
  *
  * Every function is declared in Forge: those of these types (`Graph.succ(v)`, `graphOf(entry, edges)`,
  * `spanOf(node)`) and the other builtin functions (`str.upper()`, `fail(message)`, ...) are `ext fun`s of the
@@ -61,6 +63,30 @@ object Builtins {
             builtinSpan,
         )
         symTab[span.type] = span
+
+        val parseError = RecordSymbol(
+            PARSE_ERROR,
+            listOf(
+                field("message", StrType),
+                field("span", span.type),
+                field("expected", ListType(StrType)),
+            ),
+            builtinSpan,
+        )
+        symTab[parseError.type] = parseError
+
+        val parseResult = RecordSymbol(
+            PARSE_RESULT,
+            listOf(
+                field("value", OptionalType(TypeVar("T"))),
+                field("errors", ListType(parseError.type)),
+            ),
+            builtinSpan,
+            type = ComplexType(PARSE_RESULT, listOf(TypeVar("T"))),
+            opaque = true,
+            typeParams = listOf("T"),
+        )
+        symTab[parseResult.type] = parseResult
     }
 
     private fun field(name: String, type: Type) = VarSymbol(name, type, null, VarSymbol.VarKind.RECORD_FIELD)

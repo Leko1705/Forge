@@ -331,6 +331,14 @@ data class ConcreteParserRuleSymbol(
     override val span: SourceSpan
 ) : ParserRuleSymbol
 
+/** `Lang.programWithErrors(src)` of the rule `Lang.program`: a `ParseResult` with the tree and the errors. */
+data class ParserRuleWithErrorsSymbol(val rule: ParserRuleSymbol) : ParserRuleSymbol {
+    override val parser: ParserSymbol get() = rule.parser
+    override val name: String get() = rule.name + WITH_ERRORS
+    override val returnType: Type get() = ComplexType(PARSE_RESULT, listOf(rule.returnType))
+    override val span: SourceSpan? get() = rule.span
+}
+
 
 /** A port of flows: `port onTrue` or, looked up through the enclosing flows, `inh port break`. */
 data class PortSymbol(
@@ -383,6 +391,11 @@ const val VERTEX = "Vertex"
 const val GRAPH = "Graph"
 const val EDGE = "Edge"
 const val SPAN = "Span"
+const val PARSE_ERROR = "ParseError"
+const val PARSE_RESULT = "ParseResult"
+
+/** `Lang.programWithErrors(src)`: parses with `Lang.program`, recovering from syntax errors (`recover`). */
+const val WITH_ERRORS = "WithErrors"
 
 /**
  * The `ext fun`s of the standard library that the runtimes define as functions of their own, which the targets call

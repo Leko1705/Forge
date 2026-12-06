@@ -43,6 +43,12 @@ A parser rule `P.rule` is called as `P.rule(source)` in Kotlin, Java, Python and
 `Rt.Parse_error` in OCaml). In Rust it panics with an `rt::ParseError`, which `rt::catch_parse(|| ...)` turns into an
 `Err`.
 
+`P.ruleWithErrors(source)` (`parse_P_ruleWithErrors(input)`) parses with [error recovery](../reference/parsers.md#error-recovery)
+and never throws for a syntax error. It returns a `ParseResult` with `value` and `errors`, a list of `ParseError`s
+with `message`, `span` and `expected`: classes of these names in Kotlin, Java, Python and JavaScript, and records
+(`rt::field(result, 0)` for the value) in C++, Rust and OCaml, like `Span`. In Rust, the Forge record `ParseError` is
+a value; the `rt::ParseError` of a failed `parse_P_rule` is the type of the panic.
+
 Attribute evaluation recurses deeply on large trees. The C++ and Rust runtimes have `rt::with_stack(megabytes, f)` to
 run a function on a thread with a large stack, and on the JVM the stack size is set with `-Xss`.
 
@@ -68,8 +74,8 @@ as in Node.js:
 
 Everything the program declares is exported: node, record and enum classes (`new Num(1)`, `Type.INT`,
 `new Type.ERROR("x")`), interface nodes for `instanceof` (`x instanceof Expr`), functions, parsers, graphs,
-`attr_<name>`, `inh_<name>` and `coll_<name>`, and also `ForgeError`, `ParseException`, `Graph`, `Edge`, `Span`,
-`Vertex`, `graphOf` and `spanOf`.
+`attr_<name>`, `inh_<name>` and `coll_<name>`, and also `ForgeError`, `ParseException`, `ParseError`, `ParseResult`,
+`Graph`, `Edge`, `Span`, `Vertex`, `graphOf` and `spanOf`.
 
 An `int` is a number that wraps at 32 bits as on the JVM, a `float` a number rounded to 32 bits with `Math.fround`, and
 a `long` a `BigInt`. `null` is `null`, and lists are arrays. Binary parsers take an array of ints, a `Uint8Array` or an

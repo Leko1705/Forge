@@ -6,6 +6,9 @@ module Rt = struct
 exception Forge_error of string
 exception Mismatch
 
+(** A mismatch after a pin: no alternative is tried, the innermost recover handles it. *)
+exception Committed
+
 (** A failed parse: where it failed and what would have been accepted there. *)
 exception Parse_error of string * int * int * int * string list
 (* message, offset (characters, or bits for binary input), line, column (0 for binary input), expected *)
@@ -63,6 +66,8 @@ and graph = {
 let exit_kind = -1
 let synthetic_kind = -2
 let span_rid = -1
+let parse_error_rid = -2
+let parse_result_rid = -3
 
 (* set by the generated code *)
 let kind_names : string array ref = ref [||]
@@ -194,6 +199,7 @@ let rec show v =
   | Map a -> "{" ^ String.concat ", " (Array.to_list (Array.map (fun (k, x) -> show k ^ "=" ^ show x) a)) ^ "}"
   | Rec r when r.rid = span_rid ->
     (match r.fields.(0) with Str s -> s ^ ":" | _ -> "") ^ show r.fields.(1) ^ ":" ^ show r.fields.(2)
+  | Rec r when r.rid = parse_error_rid -> show r.fields.(1) ^ ": " ^ show r.fields.(0)
   | Rec r when r.item && Array.length r.fields = 0 -> r.rname
   | Rec r -> r.rname ^ "(" ^ String.concat ", " (Array.to_list (Array.mapi (fun i x -> r.fnames.(i) ^ "=" ^ show x) r.fields)) ^ ")"
   | Node n when n.kind = exit_kind -> "exit(" ^ show n.nfields.(0) ^ ")"
@@ -801,6 +807,16 @@ let new_span source line column offset length text =
   Rec { rid = span_rid; rname = "Span"; fnames = span_fields; fields = [| source; line; column; offset; length; text |]; item = false }
 let span_of v = match v with Node n -> n.span | _ -> Null
 
+(* A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. *)
+let parse_error_fields = [| "message"; "span"; "expected" |]
+let new_parse_error message span expected =
+  Rec { rid = parse_error_rid; rname = "ParseError"; fnames = parse_error_fields; fields = [| message; span; expected |]; item = false }
+
+(* What Lang.ruleWithErrors(src) returns: the tree with error nodes (null if the input could not be recovered), the errors. *)
+let parse_result_fields = [| "value"; "errors" |]
+let new_parse_result value errors =
+  Rec { rid = parse_result_rid; rname = "ParseResult"; fnames = parse_result_fields; fields = [| value; errors |]; item = false }
+
 (* ---- regular expressions ------------------------------------------------------------------ *)
 
 (** A program of the backtracking matcher (see RegexProgram in Forge): triples op a b. *)
@@ -864,6 +880,8 @@ type label = { lname : string; mutable lset : bool; mutable lvalue : v }
 let new_label name = { lname = name; lset = false; lvalue = Null }
 let label_get l = if l.lset then l.lvalue else fail ("label '" ^ l.lname ^ "' was not matched")
 let label_set l x = l.lset <- true; l.lvalue <- x
+(* the value, or null if the label was not matched (in a recovery) *)
+let label_or_null l = if l.lset then l.lvalue else Null
 
 type terminal = { re : regex; literal : string option; display : string }
 type bits = { bits : bool array; bdisplay : string }
@@ -875,9 +893,14 @@ type rule = {
   mutable body : pscope -> v;
   mutable alternatives : alt list;
   mutable rule_ops : alt list;
+  (* of an abstract rule: what it becomes when one of its alternatives fails after a pin *)
+  mutable recovery : recovery option;
 }
+(* recover while cond then then { produce }: see recover *)
+and recovery = { rnegate : bool; rcond : pscope -> v; rthen : (pscope -> v) option; rproduce : pscope -> v -> v }
 and alt = { precedence : int; operand : int option; parse : pscope -> v; extend : pscope -> v -> v }
-and memo = { mutable ok : bool; mutable value : v; mutable mend : int; mutable head : int option }
+(* merrors: the errors recovered from while parsing value, replayed when the result is reused *)
+and memo = { mutable ok : bool; mutable value : v; mutable mend : int; mutable head : int option; mutable merrors : v list }
 and pscope = {
   text : string;
   binary : bool;
@@ -894,9 +917,24 @@ and pscope = {
   mutable furthest : int;
   mutable expected : string list;
   mutable in_ops : (rule * int) option list;
+  mutable recovering : bool;      (* whether recover applies: in Lang.ruleWithErrors(src) *)
+  mutable lookahead : int;        (* inside lookaheads nothing is recovered *)
+  mutable pending : v;            (* the error of the committed mismatch being raised *)
+  mutable errors : v list;        (* the errors recovered from, the last first *)
+  mutable nerrors : int;
 }
 
-let new_rule name abstract = { rule_name = name; rule_id = next_id (); abstract; body = (fun _ -> fail "rule without a body"); alternatives = []; rule_ops = [] }
+let new_rule name abstract = { rule_name = name; rule_id = next_id (); abstract; body = (fun _ -> fail "rule without a body"); alternatives = []; rule_ops = []; recovery = None }
+
+(* back to start, forgetting the errors after the first error_count *)
+let backtrack s start error_count =
+  s.pos <- start;
+  while s.nerrors > error_count do s.errors <- List.tl s.errors; s.nerrors <- s.nerrors - 1 done
+let add_error s e = s.errors <- e :: s.errors; s.nerrors <- s.nerrors + 1
+(* the errors after the first error_count, in order *)
+let errors_since s error_count =
+  let rec take n l = if n = 0 then [] else match l with [] -> [] | x :: rest -> x :: take (n - 1) rest in
+  List.rev (take (s.nerrors - error_count) s.errors)
 let on r parse = r.alternatives <- r.alternatives @ [ { precedence = max_int; operand = None; parse; extend = (fun _ x -> x) } ]
 let prefix r p parse = r.alternatives <- r.alternatives @ [ { precedence = p; operand = Some p; parse; extend = (fun _ x -> x) } ]
 let infix_left r p extend = r.rule_ops <- r.rule_ops @ [ { precedence = p; operand = Some (p + 1); parse = (fun _ -> Null); extend } ]
@@ -978,40 +1016,38 @@ let bytes s c =
   if s.pos + c * 8 > s.psize then pfail s (string_of_int c ^ " more bytes");
   List (Array.init c (fun _ -> uint s (Int 8)))
 
-let optional s body = let start = s.pos in try body () with Mismatch -> s.pos <- start; Null
+let optional s body = let start = s.pos and error_count = s.nerrors in try body () with Mismatch -> backtrack s start error_count; Null
 let many s body =
   let result = ref [] and go = ref true in
   while !go do
-    let start = s.pos in
+    let start = s.pos and error_count = s.nerrors in
     (match body () with
      | x -> result := x :: !result; if s.pos = start then go := false
-     | exception Mismatch -> s.pos <- start; go := false)
+     | exception Mismatch -> backtrack s start error_count; go := false)
   done;
   List (Array.of_list (List.rev !result))
 let some s body = let first = body () in List (Array.append [| first |] (items (many s body)))
 let repeat s count body = let n = int_of count in let r = Array.make n Null in for i = 0 to n - 1 do r.(i) <- body () done; List r
-let and_ s body = let start = s.pos in (match body () with _ -> s.pos <- start | exception e -> s.pos <- start; raise e); Null
+(* whether body matches here; consumes nothing, recovers nothing *)
+let looking_at s body =
+  let start = s.pos and error_count = s.nerrors in
+  s.lookahead <- s.lookahead + 1;
+  let finish () = s.lookahead <- s.lookahead - 1; backtrack s start error_count in
+  match body () with
+  | _ -> finish (); true
+  | exception (Mismatch | Committed) -> finish (); false
+  | exception e -> finish (); raise e
+let and_ s body = if not (looking_at s body) then raise Mismatch; Null
 let not_ s description body =
-  let start = s.pos in
-  let matched = (match body () with _ -> true | exception Mismatch -> false) in
-  s.pos <- start;
-  if matched then pfail s ("not " ^ description);
+  if looking_at s body then pfail s ("not " ^ description);
   Null
 let one_of s alternatives =
-  let start = s.pos in
+  let start = s.pos and error_count = s.nerrors in
   let rec go = function
     | [] -> raise Mismatch
-    | a :: rest -> (try a () with Mismatch -> s.pos <- start; go rest)
+    | a :: rest -> (try a () with Mismatch -> backtrack s start error_count; go rest)
   in
   go alternatives
-let seq _ items_ value_index =
-  let values = List.map (fun (parse, label) -> let x = parse () in (match label with Some l -> label_set l x | None -> ()); x) items_ in
-  match value_index with
-  | -2 -> Null
-  | -1 -> List (Array.of_list values)
-  | i -> List.nth values i
-
-let frames = ref 0
 
 let line_of s offset =
   let line = ref 1 in
@@ -1020,6 +1056,68 @@ let line_of s offset =
 let column_of s offset =
   let rec back i = if i < 0 then -1 else if s.text.[i] = '\n' then i else back (i - 1) in
   offset - (back (min (offset - 1) (String.length s.text - 1)) + 1) + 1
+
+(* the error at the furthest position reached: what was expected there and what was found *)
+let current_error s =
+  let at = max s.furthest 0 in
+  let described = String.concat " or " s.expected in
+  let expected = List (Array.of_list (List.map (fun e -> Str e) s.expected)) in
+  let source = match s.source with Some x -> Str x | None -> Null in
+  let n = String.length s.text in
+  if not s.binary then begin
+    (* what was found: a word, or a character *)
+    let length = ref (if at < n then 1 else 0) in
+    if !length = 1 && word_char s.text.[at] then while at + !length < n && word_char s.text.[at + !length] do incr length done;
+    let text = if at < n then String.sub s.text at !length else "" in
+    let found = if !length > 0 then "'" ^ text ^ "'" else "end of input" in
+    let span = new_span source (Int (line_of s at)) (Int (column_of s at)) (Int at) (Int !length) (Str text) in
+    new_parse_error (Str ("expected " ^ described ^ ", found " ^ found)) span expected
+  end else begin
+    let b = at / 8 in
+    let found = if b < n then Printf.sprintf "0x%02X" (Char.code s.text.[b]) else "end of input" in
+    new_parse_error (Str ("expected " ^ described ^ ", found " ^ found)) (new_span source (Int 0) (Int 0) (Int at) (Int 0) (Str "")) expected
+  end
+
+(* an item after a pin: its mismatch is committed, an error *)
+let pinned s body = try body () with Mismatch -> s.pending <- current_error s; raise Committed
+
+(* skips what a recovery skips at once: a word, or another character (a byte of binary input) *)
+let skip_unit s =
+  skip_ignored s;
+  if s.pos < s.psize then begin
+    if s.binary then s.pos <- (s.pos / 8 + 1) * 8
+    else if word_char s.text.[s.pos] then
+      while s.pos < String.length s.text && word_char s.text.[s.pos] do s.pos <- s.pos + 1 done
+    else s.pos <- s.pos + 1
+  end
+
+(* Parses body; on a committed mismatch in it (when recovering), records the error, skips input while the condition of
+   the recovery holds, parses its then and returns what it produces. *)
+let recover s r body =
+  try body () with Committed when s.recovering && s.lookahead = 0 && not (is_null s.pending) ->
+    let error = s.pending in
+    let at = s.pos and error_count = s.nerrors in
+    add_error s error;
+    s.furthest <- -1;
+    s.expected <- [];
+    while s.pos < s.psize && looking_at s (fun () -> r.rcond s) <> r.rnegate do skip_unit s done;
+    (match r.rthen with
+     | Some t -> (try ignore (t s) with Mismatch -> backtrack s at error_count; s.pending <- error; raise Committed)
+     | None -> ());
+    s.pending <- Null;
+    r.rproduce s error
+
+let seq_pinned s items_ value_index pin =
+  let values = List.mapi (fun k (parse, label) ->
+    let x = if pin >= 0 && k >= pin then pinned s parse else parse () in
+    (match label with Some l -> label_set l x | None -> ()); x) items_ in
+  match value_index with
+  | -2 -> Null
+  | -1 -> List (Array.of_list values)
+  | i -> List.nth values i
+let seq s items_ value_index = seq_pinned s items_ value_index (-1)
+
+let frames = ref 0
 
 (* The nodes a rule returned: the value, those in the lists (and tuples) and maps of the value, and the children of
    those nodes, as far as they have no position yet. *)
@@ -1060,11 +1158,12 @@ let rec apply_prec s r precedence =
      | None -> ());
     if not m.ok then raise Mismatch;
     s.pos <- m.mend;
+    List.iter (add_error s) m.merrors;
     m.value
   | None ->
     incr frames;
     let frame = !frames in
-    let m = { ok = false; value = Null; mend = start; head = Some frame } in
+    let m = { ok = false; value = Null; mend = start; head = Some frame; merrors = [] } in
     Hashtbl.replace s.memos k m;
     s.stack <- frame :: s.stack;
     s.in_ops <- None :: s.in_ops;
@@ -1076,32 +1175,43 @@ let rec apply_prec s r precedence =
       Hashtbl.remove s.left_recursive frame;
       Hashtbl.remove s.involved frame
     in
+    let error_count = s.nerrors in
     (try
-       ignore (attempt s r precedence start m);
+       ignore (attempt s r precedence start m error_count);
        if Hashtbl.mem s.left_recursive frame then begin
          let go = ref true in
          while !go && m.ok do
-           let value = m.value and e = m.mend in
-           if not (attempt s r precedence start m) || m.mend <= e then begin
-             m.ok <- true; m.value <- value; m.mend <- e; go := false
+           let value = m.value and e = m.mend and grown = m.merrors in
+           if not (attempt s r precedence start m error_count) || m.mend <= e then begin
+             m.ok <- true; m.value <- value; m.mend <- e; m.merrors <- grown; go := false;
+             backtrack s start error_count;
+             List.iter (add_error s) grown
            end
          done
        end;
        cleanup ()
-     with ex -> cleanup (); raise ex);
+     with
+     | Committed ->
+       (* not memoized: the next attempt here fails the same way, and reports the error again *)
+       cleanup (); Hashtbl.remove s.memos k; raise Committed
+     | ex -> cleanup (); raise ex);
     if not m.ok then (s.pos <- start; raise Mismatch);
     s.pos <- m.mend;
     record s m.value start m.mend;
     m.value
 
-and attempt s r precedence start into =
-  s.pos <- start;
+and attempt s r precedence start into error_count =
+  backtrack s start error_count;
   (match run s r precedence with
-   | x -> into.value <- x; into.mend <- s.pos; into.ok <- true
-   | exception Mismatch -> into.ok <- false);
+   | x -> into.value <- x; into.mend <- s.pos; into.ok <- true; into.merrors <- errors_since s error_count
+   | exception Mismatch -> into.ok <- false; backtrack s start error_count);
   into.ok
 
-and run s r precedence = if r.abstract then climb s r precedence else r.body s
+and run s r precedence =
+  if not r.abstract then r.body s
+  else match r.recovery with
+    | None -> climb s r precedence
+    | Some rc -> recover s rc (fun () -> climb s r precedence)
 
 and in_operator s r operand block =
   s.in_ops <- (match operand with Some p -> Some (r, p) | None -> None) :: s.in_ops;
@@ -1110,13 +1220,13 @@ and in_operator s r operand block =
   | exception e -> s.in_ops <- List.tl s.in_ops; raise e
 
 and climb s r min_precedence =
-  let start = s.pos in
+  let start = s.pos and error_count = s.nerrors in
   let rec first = function
     | [] -> if r.alternatives = [] then fail ("abstract rule '" ^ r.rule_name ^ "' has no alternatives") else raise Mismatch
     | a :: rest ->
       (match in_operator s r a.operand (fun () -> a.parse s) with
        | x -> record s x start s.pos; x
-       | exception Mismatch -> s.pos <- start; first rest)
+       | exception Mismatch -> backtrack s start error_count; first rest)
   in
   let left = ref (first r.alternatives) in
   let rec extend = function
@@ -1124,11 +1234,11 @@ and climb s r min_precedence =
     | op :: rest ->
       if op.precedence < min_precedence then extend rest
       else begin
-        let before = s.pos in
+        let before = s.pos and errors_before = s.nerrors in
         let current = !left in
         match in_operator s r op.operand (fun () -> op.extend s current) with
         | x -> if s.pos = before then extend rest else (left := x; record s x start s.pos; true)
-        | exception Mismatch -> s.pos <- before; extend rest
+        | exception Mismatch -> backtrack s before errors_before; extend rest
       end
   in
   while extend r.rule_ops do () done;
@@ -1141,42 +1251,60 @@ let operand s =
   | Some (r, p) :: _ -> apply_prec s r p
   | _ -> fail "an operand outside of an operator"
 
+(* whether all input was read (after ignored text); otherwise, the end of input is expected here *)
+let at_end s =
+  skip_ignored s;
+  if s.pos = s.psize then true
+  else begin
+    if s.pos > s.furthest then (s.furthest <- s.pos; s.expected <- []);
+    if s.pos = s.furthest && not (List.mem "end of input" s.expected) then s.expected <- s.expected @ [ "end of input" ];
+    false
+  end
+
+(* the Parse_error of an error record *)
+let exception_of s error =
+  let fields = match error with Rec r -> r.fields | _ -> fail "not a ParseError" in
+  let message = str_of fields.(0) in
+  let span = match fields.(1) with Rec r -> r.fields | _ -> fail "not a Span" in
+  let expected = List.map str_of (Array.to_list (items fields.(2))) in
+  let at = int_of span.(3) in
+  let prefix = match s.source with Some x -> x ^ ":" | None -> "" in
+  if not s.binary then begin
+    let line = int_of span.(1) and column = int_of span.(2) in
+    Parse_error (prefix ^ string_of_int line ^ ":" ^ string_of_int column ^ ": " ^ message, at, line, column, expected)
+  end else begin
+    let b = at / 8 and bit = at mod 8 in
+    let where = if bit = 0 then "byte " ^ string_of_int b else "byte " ^ string_of_int b ^ ", bit " ^ string_of_int bit in
+    Parse_error (prefix ^ where ^ ": " ^ message, at, 0, 0, expected)
+  end
+
 let parse_all s r =
-  let error () =
-    let at = max s.furthest 0 in
-    let described = String.concat " or " s.expected in
-    let prefix = match s.source with Some x -> x ^ ":" | None -> "" in
-    if not s.binary then begin
-      let found = if at < String.length s.text then "'" ^ String.make 1 s.text.[at] ^ "'" else "end of input" in
-      let line = line_of s at and column = column_of s at in
-      Parse_error (prefix ^ string_of_int line ^ ":" ^ string_of_int column ^ ": expected " ^ described ^ ", found " ^ found, at, line, column, s.expected)
-    end else begin
-      let b = at / 8 and bit = at mod 8 in
-      let where = if bit = 0 then "byte " ^ string_of_int b else "byte " ^ string_of_int b ^ ", bit " ^ string_of_int bit in
-      let found = if b < String.length s.text then Printf.sprintf "0x%02X" (Char.code s.text.[b]) else "end of input" in
-      Parse_error (prefix ^ where ^ ": expected " ^ described ^ ", found " ^ found, at, 0, 0, s.expected)
-    end
-  in
   match apply s r with
-  | result ->
-    skip_ignored s;
-    if s.pos = s.psize then result
-    else begin
-      if s.pos > s.furthest then (s.furthest <- s.pos; s.expected <- []);
-      if s.pos = s.furthest && not (List.mem "end of input" s.expected) then s.expected <- s.expected @ [ "end of input" ];
-      raise (error ())
-    end
-  | exception Mismatch -> raise (error ())
+  | result -> if at_end s then result else raise (exception_of s (current_error s))
+  | exception Mismatch -> raise (exception_of s (current_error s))
+  | exception Committed -> raise (exception_of s s.pending)
+
+(* parses all input with r, recovering from errors where the grammar says how *)
+let parse_all_with_errors s r =
+  s.recovering <- true;
+  let value = match apply s r with
+    | v -> if not (at_end s) then add_error s (current_error s); v
+    | exception Mismatch -> add_error s (current_error s); Null
+    | exception Committed -> add_error s s.pending; Null
+  in
+  new_parse_result value (List (Array.of_list (List.rev s.errors)))
 
 let new_scope text binary skip keywords source =
   let unit = if binary then 8 else 1 in
   { text; binary; skip; keywords; source; unit; psize = String.length text * unit; pos = 0; memos = Hashtbl.create 256; stack = [];
-    left_recursive = Hashtbl.create 8; involved = Hashtbl.create 8; furthest = -1; expected = []; in_ops = [] }
+    left_recursive = Hashtbl.create 8; involved = Hashtbl.create 8; furthest = -1; expected = []; in_ops = [];
+    recovering = false; lookahead = 0; pending = Null; errors = []; nerrors = 0 }
 
+let binary_input input = String.init (Array.length (items input)) (fun i -> Char.chr (int_of (items input).(i) land 0xFF))
 let parse_text r skip keywords input = parse_all (new_scope (str_of input) false skip keywords None) r
-let parse_binary r skip keywords input =
-  let bytes = String.init (Array.length (items input)) (fun i -> Char.chr (int_of (items input).(i) land 0xFF)) in
-  parse_all (new_scope bytes true skip keywords None) r
+let parse_binary r skip keywords input = parse_all (new_scope (binary_input input) true skip keywords None) r
+let parse_text_with_errors r skip keywords input = parse_all_with_errors (new_scope (str_of input) false skip keywords None) r
+let parse_binary_with_errors r skip keywords input = parse_all_with_errors (new_scope (binary_input input) true skip keywords None) r
 
 end
 (* ==== end of Forge runtime =================================================================== *)

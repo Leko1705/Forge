@@ -458,6 +458,15 @@ data class Span(
     override fun toString(): kotlin.String = (if (source != null) source + ":" else "") + line + ":" + column
 }
 
+/** A syntax error a parser recovered from (`recover`): [message] is `expected ..., found ...`, without the position. */
+data class ParseError(
+    val message: kotlin.String,
+    val span: Span,
+    val expected: kotlin.collections.List<kotlin.String>,
+) {
+    override fun toString(): kotlin.String = span.toString() + ": " + message
+}
+
 /** Where [node] was parsed from, or `null` if no parser created it. */
 fun spanOf(node: Vertex): Span? = (node as? __Node)?.__span
 

@@ -6,6 +6,9 @@ import com.leko.forge.llir.Function
 import com.leko.forge.model.EDGE
 import com.leko.forge.model.GRAPH
 import com.leko.forge.model.SPAN
+import com.leko.forge.model.PARSE_ERROR
+import com.leko.forge.model.PARSE_RESULT
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.types.*
 
 /**
@@ -295,6 +298,14 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
             }
             line("    rules.push({")
             line("        let mut r = rt::Rule::new(${string(rule.name)}, None);")
+            rule.recovery?.let { rec ->
+                val then = rec.then?.let { "Some(Rc::new(|_s: &mut rt::PScope| -> rt::R { Ok(${grammar(it, emptyMap())}) }))" } ?: "None"
+                val produce = names.scoped {
+                    val error = names.bind("error")
+                    "Rc::new(|_s: &mut rt::PScope, $error: &V| -> rt::R { let $error = $error.clone(); Ok(${expr(rec.producer)}) })"
+                }
+                line("        r.recovery = Some(rt::Recovery { negate: ${rec.negate}, cond: Rc::new(|_s: &mut rt::PScope| -> rt::R { Ok(${grammar(rec.cond, emptyMap())}) }), then: $then, produce: $produce });")
+            }
             for (alt in rule.alternatives) {
                 when (alt.operator) {
                     null -> line("        r.on(Rc::new(|_s: &mut rt::PScope| -> rt::R { Ok(${alternative(alt, null)}) }));")
@@ -323,6 +334,8 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
         for (rule in parser.rules.values) {
             val entry = if (parser.binary) "rt::parse_binary" else "rt::parse_text"
             line("pub fn parse_${p}_${rule.name}(input: V) -> V { $entry(grammar_$p(), ${ruleIds.getValue(rule.name)}, &input) }")
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            line("pub fn parse_${p}_${rule.name}$WITH_ERRORS(input: V) -> V { ${entry}_with_errors(grammar_$p(), ${ruleIds.getValue(rule.name)}, &input) }")
         }
         line()
     }
@@ -331,11 +344,24 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "_s.one_of(&[${options.joinToString(", ") { closure(it) }}])?"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "_s.one_of(&[${options.joinToString(", ") { closure(it) }}])?"
+        return alt.recovery?.let { recover(it, emptyMap(), choice) } ?: choice
     }
 
-    private fun option(option: GrammarOption): String = names.scoped {
+    /** `_s.recover(negate, cond, then, produce, body)?`, where [body] is code; [cells] are the option's labels. */
+    private fun recover(recovery: GrammarRecovery, cells: Map<String, String>, body: String): String {
+        val then = recovery.then?.let { closure(grammar(it, emptyMap())) }?.let { "Some($it)" } ?: "None"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "$it.or_null()") }
+            "&(|_s: &mut rt::PScope, $error: &V| -> rt::R { let $error = $error.clone(); Ok(${expr(recovery.producer)}) })"
+        }
+        return "_s.recover(${recovery.negate}, ${closure(grammar(recovery.cond, emptyMap()))}, $then, $produce, ${closure(body)})?"
+    }
+
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "$cell.get()")
@@ -343,10 +369,11 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
         }
         val labels = cells.toMap()
         val body = grammar(option.body, labels)
-        if (cells.isEmpty() && option.producer == null) body
+        if (cells.isEmpty() && option.producer == null && recovery == null) body
         else {
             val declarations = cells.joinToString(" ") { (name, cell) -> "let $cell = rt::Label::new(${string(name)});" }
-            val result = if (option.producer == null) body else "{ let _ = $body; ${expr(option.producer!!)} }"
+            var result = if (option.producer == null) body else "{ let _ = $body; ${expr(option.producer!!)} }"
+            if (recovery != null) result = recover(recovery, labels, result)
             "{ $declarations $result }"
         }
     }
@@ -376,7 +403,7 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
             val items = e.items.joinToString(", ") { item ->
                 "(${closure(grammar(item.expr, labels))}, ${item.label?.let { "Some(&${labels.getValue(it)})" } ?: "None"})"
             }
-            "_s.seq(&[$items], ${e.valueIndex ?: -2})?"
+            if (e.pin == null) "_s.seq(&[$items], ${e.valueIndex ?: -2})?" else "_s.seq_pinned(&[$items], ${e.valueIndex ?: -2}, ${e.pin})?"
         }
     }
 
@@ -417,6 +444,8 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
             type.name == EDGE -> "matches!($v, V::Edge(_))"
             type.name == GRAPH -> "matches!($v, V::Graph(_))"
             type.name == SPAN -> "rt::rec_is(&$v, rt::SPAN_RID)"
+            type.name == PARSE_ERROR -> "rt::rec_is(&$v, rt::PARSE_ERROR_RID)"
+            type.name == PARSE_RESULT -> "rt::rec_is(&$v, rt::PARSE_RESULT_RID)"
             type.name in s.nodeNames -> isNode(s.nodeOf(type)!!, "&$v")
             type.name in s.enumNames -> module.enums.first { it.name == type.name }.items
                 .joinToString(" || ", "(", ")") { "rt::rec_is(&$v, ${rid(type.name + "." + it.itemName)})" }
@@ -483,6 +512,7 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
         is CreateRecord -> when (v.target.name) {
             EDGE -> "rt::new_edge(${v.args.joinToString(", ") { expr(it) }})"
             SPAN -> "rt::new_span(${v.args.joinToString(", ") { expr(it) }})"
+            PARSE_ERROR -> "rt::new_parse_error(${v.args.joinToString(", ") { expr(it) }})"
             else -> "rt::new_rec(${rid(v.target.name)}, ${string(v.target.name)}, &[${v.target.fields.keys.joinToString(", ") { string(it) }}], false, ${vec(v.args)})"
         }
         is CreateEnum -> if (v.target.fields.isEmpty()) "${itemConst(v.target)}()"

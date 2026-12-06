@@ -7,6 +7,11 @@ package com.leko.forge.gen
  * recursion (seed growing), abstract rules with operators (precedence climbing), text and binary input.
  * Rule bodies run imperatively: a mismatch throws a preallocated exception and the combinators backtrack
  * by resetting the position. Errors report the furthest position reached and what was expected there.
+ *
+ * After a pin (`'let' ^ name: ident`), a mismatch is committed: it is no longer a reason to try another alternative,
+ * and it travels up to the innermost `recover`, which records the error, skips input and returns an error node. The
+ * errors are part of the parse state: backtracking forgets those of the alternative it leaves, and memoized results
+ * replay theirs. Without recovery (`Lang.program(src)`), a committed mismatch is a [ParseException].
  */
 internal val KOTLIN_PARSER_RUNTIME: String = """
 // ==== Forge parser runtime ===================================================================
@@ -25,13 +30,24 @@ class ParseException(
     val source: kotlin.String?,
 ) : kotlin.RuntimeException(message)
 
+/** The result of `Lang.ruleWithErrors(src)`: the tree with error nodes, `null` if the input could not be recovered. */
+class ParseResult<T>(val value: T?, val errors: kotlin.collections.List<ParseError>)
+
+/** What `recover while ... then ... { ... }` does: see [__ParseScope.__recover]. */
+class __Recovery<T>(
+    val negate: kotlin.Boolean,
+    val cond: __ParseScope.() -> kotlin.Any?,
+    val then: (__ParseScope.() -> kotlin.Any?)?,
+    val produce: __ParseScope.(ParseError) -> T,
+)
+
 open class __Rule<T>(val name: kotlin.String, private val body: (__ParseScope.() -> T)?) {
     open fun run(scope: __ParseScope, precedence: kotlin.Int): T = body!!(scope)
     override fun toString(): kotlin.String = name
 }
 
 /** A rule made of alternatives and operators (with precedence and associativity), added with [on], [prefix], ... */
-class __AbstractRule<T>(name: kotlin.String) : __Rule<T>(name, null) {
+class __AbstractRule<T>(name: kotlin.String, private val recovery: __Recovery<T>? = null) : __Rule<T>(name, null) {
     class Alternative<T>(
         val precedence: kotlin.Int,
         /** Binding strength of the operand; `null` for plain alternatives. */
@@ -52,7 +68,8 @@ class __AbstractRule<T>(name: kotlin.String) : __Rule<T>(name, null) {
     fun infixRight(precedence: kotlin.Int, operator: __ParseScope.(T) -> T) { operators.add(Alternative(precedence, precedence, extend = operator)) }
     fun postfix(precedence: kotlin.Int, operator: __ParseScope.(T) -> T) { operators.add(Alternative(precedence, precedence, extend = operator)) }
 
-    override fun run(scope: __ParseScope, precedence: kotlin.Int): T = scope.__climb(this, precedence)
+    override fun run(scope: __ParseScope, precedence: kotlin.Int): T =
+        if (recovery == null) scope.__climb(this, precedence) else scope.__recover(recovery) { scope.__climb(this, precedence) }
 }
 
 /** A terminal: a regular expression. Literals must not end inside a word (`fun` does not match `funny`). */
@@ -76,6 +93,9 @@ class __Label<T>(private val name: kotlin.String) {
         set = true
     }
 
+    /** The value, or `null` if the label was not matched (in a recovery). */
+    fun orNull(): T? = if (set) value else null
+
     @Suppress("UNCHECKED_CAST")
     operator fun getValue(thisRef: kotlin.Any?, property: kotlin.reflect.KProperty<*>): T {
         kotlin.check(set) { "label '" + name + "' was not matched" }
@@ -94,6 +114,21 @@ class __ParseScope(
     /** Thrown on a mismatch; preallocated without a stack trace, so backtracking stays cheap. */
     private object Mismatch : kotlin.RuntimeException("mismatch", null, false, false)
 
+    /** Thrown on a mismatch after a pin: no alternative is tried, the innermost `recover` handles it. */
+    private object Committed : kotlin.RuntimeException("committed", null, false, false)
+
+    /** Whether `recover` applies: in `Lang.ruleWithErrors(src)`. */
+    private var recovering = false
+
+    /** Inside a lookahead (`!x`, `&x`, the condition of a recovery) nothing is recovered. */
+    private var lookahead = 0
+
+    /** The error of the committed mismatch being thrown. */
+    private var pending: ParseError? = null
+
+    /** The errors recovered from, in the order of the input. */
+    private val errors = kotlin.collections.ArrayList<ParseError>()
+
     private class Frame
     private class Key(val rule: __Rule<*>, val pos: kotlin.Int, val precedence: kotlin.Int) {
         override fun hashCode(): kotlin.Int = (java.lang.System.identityHashCode(rule) * 31 + pos) * 31 + precedence
@@ -101,7 +136,10 @@ class __ParseScope(
             other is Key && other.rule === rule && other.pos == pos && other.precedence == precedence
     }
     /** [head] is set while the rule runs at this position, to detect left recursion. */
-    private class Memo(var ok: kotlin.Boolean, var value: kotlin.Any?, var end: kotlin.Int, var head: Frame?)
+    private class Memo(var ok: kotlin.Boolean, var value: kotlin.Any?, var end: kotlin.Int, var head: Frame?) {
+        /** The errors recovered from while parsing [value]: replayed when the result is reused. */
+        var errors: kotlin.collections.List<ParseError> = kotlin.collections.emptyList()
+    }
 
     /** Position units per character: 1 for text, 8 bits for binary input. */
     private val unit = if (bytes == null) 1 else 8
@@ -215,22 +253,30 @@ class __ParseScope(
 
     fun <T> __optional(body: () -> T): T? {
         val start = pos
+        val errorCount = errors.size
         return try {
             body()
         } catch (_: Mismatch) {
-            pos = start
+            backtrack(start, errorCount)
             null
         }
+    }
+
+    /** Back to [start], forgetting the errors after the first [errorCount]. */
+    private fun backtrack(start: kotlin.Int, errorCount: kotlin.Int) {
+        pos = start
+        while (errors.size > errorCount) errors.removeAt(errors.size - 1)
     }
 
     fun <T> __many(body: () -> T): kotlin.collections.List<T> {
         val result = kotlin.collections.ArrayList<T>()
         while (true) {
             val start = pos
+            val errorCount = errors.size
             try {
                 result.add(body())
             } catch (_: Mismatch) {
-                pos = start
+                backtrack(start, errorCount)
                 return result
             }
             if (pos == start) return result // matched nothing: stop, or this would loop forever
@@ -246,39 +292,103 @@ class __ParseScope(
 
     /** `&x`: [body] must match here; consumes nothing. */
     fun __and(body: () -> kotlin.Any?): kotlin.Unit {
+        if (!lookingAt(body)) throw Mismatch
+    }
+
+    /** Whether [body] matches here; consumes nothing, recovers nothing. */
+    private fun lookingAt(body: () -> kotlin.Any?): kotlin.Boolean {
         val start = pos
+        val errorCount = errors.size
+        lookahead++
         try {
             body()
+            return true
+        } catch (_: Mismatch) {
+            return false
+        } catch (_: Committed) {
+            return false
         } finally {
-            pos = start
+            lookahead--
+            backtrack(start, errorCount)
         }
     }
 
     /** `!x`: [body] must not match here; consumes nothing. */
     fun __not(description: kotlin.String, body: () -> kotlin.Any?): kotlin.Unit {
-        val start = pos
-        val matched = try {
-            body()
-            true
-        } catch (_: Mismatch) {
-            false
-        } finally {
-            pos = start
-        }
-        if (matched) __fail("not " + description)
+        if (lookingAt(body)) __fail("not " + description)
     }
 
     /** Ordered choice: the first alternative that matches. */
     fun <T> __oneOf(vararg alternatives: () -> T): T {
         val start = pos
+        val errorCount = errors.size
         for (alternative in alternatives) {
             try {
                 return alternative()
             } catch (_: Mismatch) {
-                pos = start
+                backtrack(start, errorCount)
             }
         }
         throw Mismatch
+    }
+
+    // ---- pins and recovery ----------------------------------------------------------------
+
+    /** An item after a pin: its mismatch is committed, an error. */
+    fun <T> __pinned(body: () -> T): T {
+        try {
+            return body()
+        } catch (_: Mismatch) {
+            pending = currentError()
+            throw Committed
+        }
+    }
+
+    /**
+     * Parses [body]; on a committed mismatch in it (when recovering), records the error, skips input while the
+     * condition of [recovery] holds, parses its `then` and returns what it produces.
+     */
+    fun <T> __recover(recovery: __Recovery<T>, body: () -> T): T {
+        try {
+            return body()
+        } catch (c: Committed) {
+            if (!recovering || lookahead > 0) throw c
+            val error = pending ?: throw c
+            val at = pos
+            val errorCount = errors.size
+            errors.add(error)
+            furthest = -1
+            expected.clear()
+            while (pos < size && lookingAt { recovery.cond(this) } != recovery.negate) skipUnit()
+            val then = recovery.then
+            if (then != null) {
+                try {
+                    then(this)
+                } catch (_: Mismatch) {
+                    // the recovery does not apply: the mismatch stays committed
+                    backtrack(at, errorCount)
+                    pending = error
+                    throw c
+                }
+            }
+            pending = null
+            return recovery.produce(this, error)
+        }
+    }
+
+    /** Skips what a recovery skips at once: a word, or another character (a byte of binary input). */
+    private fun skipUnit() {
+        skipIgnored()
+        if (pos >= size) return
+        if (bytes != null) {
+            pos = (pos / 8 + 1) * 8
+            return
+        }
+        if (isWordChar(text[pos])) {
+            while (pos < text.length && isWordChar(text[pos])) pos++
+        } else {
+            pos++
+        }
     }
 
     // ---- abstract rules -------------------------------------------------------------------
@@ -307,12 +417,13 @@ class __ParseScope(
     /** Precedence climbing: one alternative or prefix operator, then infix and postfix operators binding strongly enough. */
     fun <T> __climb(rule: __AbstractRule<T>, minPrecedence: kotlin.Int): T {
         val start = pos
+        val errorCount = errors.size
         var left: T = run {
             for (alternative in rule.alternatives) {
                 try {
                     return@run inOperator(rule, alternative.operandPrecedence) { alternative.parse!!(this) }.also { record(it, start, pos) }
                 } catch (_: Mismatch) {
-                    pos = start
+                    backtrack(start, errorCount)
                 }
             }
             kotlin.check(rule.alternatives.isNotEmpty()) { "abstract rule '" + rule.name + "' has no alternatives" }
@@ -322,6 +433,7 @@ class __ParseScope(
             for (operator in rule.operators) {
                 if (operator.precedence < minPrecedence) continue
                 val before = pos
+                val errorsBefore = errors.size
                 try {
                     val extended = inOperator(rule, operator.operandPrecedence) { operator.extend!!(this, left) }
                     if (pos == before) continue // consumed nothing: would loop forever
@@ -329,7 +441,7 @@ class __ParseScope(
                     record(extended, start, pos)
                     continue@extend
                 } catch (_: Mismatch) {
-                    pos = before
+                    backtrack(before, errorsBefore)
                 }
             }
             return left
@@ -353,6 +465,7 @@ class __ParseScope(
             }
             if (!m.ok) throw Mismatch
             pos = m.end
+            errors.addAll(m.errors)
             return m.value as T
         }
 
@@ -361,19 +474,27 @@ class __ParseScope(
         memo[key] = m
         stack.add(frame)
         operators.add(null)
+        val errorCount = errors.size
         try {
-            attempt(rule, precedence, start, m)
+            attempt(rule, precedence, start, m, errorCount)
             if (frame in leftRecursive) {
                 // grow the seed as long as each attempt consumes more input
                 while (m.ok) {
                     val value = m.value
                     val end = m.end
-                    if (!attempt(rule, precedence, start, m) || m.end <= end) {
-                        m.ok = true; m.value = value; m.end = end
+                    val grown = m.errors
+                    if (!attempt(rule, precedence, start, m, errorCount) || m.end <= end) {
+                        m.ok = true; m.value = value; m.end = end; m.errors = grown
+                        backtrack(start, errorCount)
+                        errors.addAll(grown)
                         break
                     }
                 }
             }
+        } catch (c: Committed) {
+            // not memoized: the next attempt here fails the same way, and reports the error again
+            memo.remove(key)
+            throw c
         } finally {
             operators.removeAt(operators.size - 1)
             stack.removeAt(stack.size - 1)
@@ -391,14 +512,16 @@ class __ParseScope(
         return m.value as T
     }
 
-    private fun attempt(rule: __Rule<*>, precedence: kotlin.Int, start: kotlin.Int, into: Memo): kotlin.Boolean {
-        pos = start
+    private fun attempt(rule: __Rule<*>, precedence: kotlin.Int, start: kotlin.Int, into: Memo, errorCount: kotlin.Int): kotlin.Boolean {
+        backtrack(start, errorCount)
         try {
             into.value = rule.run(this, precedence)
             into.end = pos
             into.ok = true
+            into.errors = if (errors.size == errorCount) kotlin.collections.emptyList() else errors.subList(errorCount, errors.size).toList()
         } catch (_: Mismatch) {
             into.ok = false
+            backtrack(start, errorCount)
         }
         return into.ok
     }
@@ -463,34 +586,71 @@ class __ParseScope(
     fun <T> __parseAll(rule: __Rule<T>): T {
         try {
             val result = __apply(rule)
-            skipIgnored()
-            if (pos == size) return result
-            if (pos > furthest) {
-                furthest = pos
-                expected.clear()
-            }
-            if (pos == furthest) expected.add("end of input")
+            if (atEnd()) return result
         } catch (_: Mismatch) {
+        } catch (_: Committed) {
+            throw exception(pending!!)
         }
-        throw error()
+        throw exception(currentError())
     }
 
-    private fun error(): ParseException {
+    /** Parses all input with [rule], recovering from errors where the grammar says how. */
+    fun <T> __parseAllWithErrors(rule: __Rule<T>): ParseResult<T> {
+        recovering = true
+        val value: T? = try {
+            val result = __apply(rule)
+            if (!atEnd()) errors.add(currentError())
+            result
+        } catch (_: Mismatch) {
+            errors.add(currentError())
+            null
+        } catch (_: Committed) {
+            errors.add(pending!!)
+            null
+        }
+        return ParseResult(value, errors.toList())
+    }
+
+    /** Whether all input was read (after ignored text); otherwise, the end of input is expected here. */
+    private fun atEnd(): kotlin.Boolean {
+        skipIgnored()
+        if (pos == size) return true
+        if (pos > furthest) {
+            furthest = pos
+            expected.clear()
+        }
+        if (pos == furthest) expected.add("end of input")
+        return false
+    }
+
+    /** The error at the furthest position reached: what was expected there and what was found. */
+    private fun currentError(): ParseError {
         val at = kotlin.math.max(furthest, 0)
         val expected = this.expected.toList()
         val described = expected.joinToString(" or ")
-        val prefix = if (source != null) source + ":" else ""
         if (bytes == null) {
-            val found = if (at < text.length) "'" + text[at] + "'" else "end of input"
-            val line = lineOf(at)
-            val column = columnOf(at)
-            return ParseException(prefix + line + ":" + column + ": expected " + described + ", found " + found, at, line, column, expected, source)
+            // what was found: a word, or a character
+            var length = if (at < text.length) 1 else 0
+            if (length == 1 && isWordChar(text[at])) while (at + length < text.length && isWordChar(text[at + length])) length++
+            val found = if (length > 0) "'" + text.substring(at, at + length) + "'" else "end of input"
+            val span = Span(source, lineOf(at), columnOf(at), at, length, text.substring(at, at + length))
+            return ParseError("expected " + described + ", found " + found, span, expected)
         }
         val byte = at / 8
-        val bit = at % 8
-        val where = if (bit == 0) "byte " + byte else "byte " + byte + ", bit " + bit
         val found = if (byte < bytes.size) "0x" + (bytes[byte].toInt() and 0xFF).toString(16).uppercase().padStart(2, '0') else "end of input"
-        return ParseException(prefix + where + ": expected " + described + ", found " + found, at, 0, 0, expected, source)
+        return ParseError("expected " + described + ", found " + found, Span(source, 0, 0, at, 0, ""), expected)
+    }
+
+    private fun exception(error: ParseError): ParseException {
+        val prefix = if (source != null) source + ":" else ""
+        val span = error.span
+        if (bytes == null) {
+            return ParseException(prefix + span.line + ":" + span.column + ": " + error.message, span.offset, span.line, span.column, error.expected, source)
+        }
+        val at = span.offset
+        val bit = at % 8
+        val where = if (bit == 0) "byte " + at / 8 else "byte " + at / 8 + ", bit " + bit
+        return ParseException(prefix + where + ": " + error.message, at, 0, 0, error.expected, source)
     }
 
     private fun isWordChar(c: kotlin.Char): kotlin.Boolean = c.isLetterOrDigit() || c == '_'
@@ -499,6 +659,16 @@ class __ParseScope(
 /** Parses all of [text] with [rule]. */
 fun <T> __parseText(rule: __Rule<T>, text: kotlin.String, skip: kotlin.String?, keywords: kotlin.collections.Set<kotlin.String>, source: kotlin.String?): T =
     __ParseScope(text, null, skip?.let { java.util.regex.Pattern.compile(it) }, keywords, source).__parseAll(rule)
+
+/** Parses all of [text] with [rule], recovering from errors. */
+fun <T> __parseTextWithErrors(rule: __Rule<T>, text: kotlin.String, skip: kotlin.String?, keywords: kotlin.collections.Set<kotlin.String>, source: kotlin.String?): ParseResult<T> =
+    __ParseScope(text, null, skip?.let { java.util.regex.Pattern.compile(it) }, keywords, source).__parseAllWithErrors(rule)
+
+/** Parses all bits of [bytes] with [rule], recovering from errors. */
+fun <T> __parseBinaryWithErrors(rule: __Rule<T>, bytes: kotlin.ByteArray, skip: kotlin.String?, keywords: kotlin.collections.Set<kotlin.String>, source: kotlin.String?): ParseResult<T> {
+    val text = kotlin.CharArray(bytes.size) { (bytes[it].toInt() and 0xFF).toChar() }.concatToString()
+    return __ParseScope(text, bytes, skip?.let { java.util.regex.Pattern.compile(it) }, keywords, source).__parseAllWithErrors(rule)
+}
 
 /** Parses all bits of [bytes] with [rule]. */
 fun <T> __parseBinary(rule: __Rule<T>, bytes: kotlin.ByteArray, skip: kotlin.String?, keywords: kotlin.collections.Set<kotlin.String>, source: kotlin.String?): T {

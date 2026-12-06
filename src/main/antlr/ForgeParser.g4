@@ -128,7 +128,12 @@ parserDef: PARSER name=IDENT parserOption*;
 parserOption: key=IDENT REGEX_STRING*;
 
 parseRuleDef
-    : RULE parserName=IDENT DOT ruleName=IDENT COLON returnType=type operatorSpec? (ARROW parserRuleOption (IOR parserRuleOption)*)?
+    : RULE parserName=IDENT DOT ruleName=IDENT COLON returnType=type operatorSpec? (ARROW parserRuleOption (IOR parserRuleOption)*)? recovery?
+    ;
+
+// recover while !(';' | 'end') then ';'? { BadStmt(error.message) }: what a rule that failed after a pin (^) becomes
+recovery
+    : RECOVER whileWord=IDENT (predicate=(EXCLAMATIONMARK | IAND))? cond=parserPostfix (THEN then=parseRule)? LBRACE producer=expression RBRACE
     ;
 
 // an operator of an abstract rule: @prefix(30), @infixLeft(10), @infixRight(40), @postfix(50)
@@ -147,8 +152,11 @@ parserAlternative
     ;
 
 parserSequence
-    : parserLabeled+
+    : (parserLabeled | parserPin)+
     ;
+
+// 'let' ^ name: ident: after the pin, the sequence is committed: a mismatch is an error, not another alternative
+parserPin: XOR;
 
 parserLabeled
     : (label=IDENT COLON)? (predicate=(EXCLAMATIONMARK | IAND))? parserPostfix

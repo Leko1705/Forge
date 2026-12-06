@@ -1,5 +1,6 @@
 package com.leko.forge.llir
 
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.model.GRAPH
 import com.leko.forge.types.*
 
@@ -248,6 +249,11 @@ class DeadCodeElimination(private val keep: Set<String>) : OptimizationPhase() {
                     scanGrammar(parser, option.body)
                     scan(option.producer)
                 }
+                for (recovery in rule?.recoveries.orEmpty()) {
+                    scanGrammar(parser, recovery.cond)
+                    recovery.then?.let { scanGrammar(parser, it) }
+                    scan(recovery.producer)
+                }
             }
         }
 
@@ -259,7 +265,12 @@ class DeadCodeElimination(private val keep: Set<String>) : OptimizationPhase() {
                     is Call -> {
                         val owner = x.target.receiver
                         when {
-                            owner is ParserType -> rule(owner.name, x.target.name)
+                            owner is ParserType -> {
+                                // Lang.programWithErrors(src) parses with Lang.program
+                                val rules = module.parsers.firstOrNull { it.name == owner.name }?.rules.orEmpty()
+                                val name = x.target.name
+                                rule(owner.name, if (name !in rules && name.endsWith(WITH_ERRORS)) name.removeSuffix(WITH_ERRORS) else name)
+                            }
                             owner is FlowGraphType -> graph(owner.name)
                             owner is ComplexType && owner.name == GRAPH -> {}
                             else -> function(x.target)

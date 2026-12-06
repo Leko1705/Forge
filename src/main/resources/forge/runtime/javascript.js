@@ -1037,6 +1037,30 @@ Span.prototype.$fields = ["source", "line", "column", "offset", "length", "text"
 Span.prototype.$kinds = [0, 0, 0, 0, 0, 0];
 Span.prototype.$name = "Span";
 
+/** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
+class ParseError extends $Record {
+    constructor(message, span, expected) {
+        super();
+        this.message = message;
+        this.span = span;
+        this.expected = expected;
+    }
+    toString() {
+        return this.span + ": " + this.message;
+    }
+}
+ParseError.prototype.$fields = ["message", "span", "expected"];
+ParseError.prototype.$kinds = [0, 0, 0];
+ParseError.prototype.$name = "ParseError";
+
+/** What Lang.ruleWithErrors(src) returns: the tree with error nodes (null if the input could not be recovered), the errors. */
+class ParseResult {
+    constructor(value, errors) {
+        this.value = value;
+        this.errors = errors;
+    }
+}
+
 /** Where node was parsed from, or null if no parser created it. */
 function spanOf(node) {
     return node instanceof $Node ? node.$span : null;
@@ -1059,6 +1083,19 @@ class ParseException extends Error {
 
 const $MISMATCH = { mismatch: true };
 
+/** A mismatch after a pin: no alternative is tried, the innermost recover handles it. */
+const $COMMITTED = { committed: true };
+
+/** recover while cond then then { produce }: see $ParseScope.recover. */
+class $Recovery {
+    constructor(negate, cond, then, produce) {
+        this.negate = negate;
+        this.cond = cond;
+        this.then = then;
+        this.produce = produce;
+    }
+}
+
 function $rethrow(e) {
     if (e !== $MISMATCH) throw e;
 }
@@ -1078,8 +1115,9 @@ class $Rule {
 
 /** A rule made of alternatives and operators with precedence and associativity. */
 class $AbstractRule extends $Rule {
-    constructor(name) {
+    constructor(name, recovery = null) {
         super(name, null);
+        this.recovery = recovery;
         this.alternatives = []; // [precedence, operand precedence or null, parse]
         this.operators = [];    // [precedence, operand precedence, extend]
     }
@@ -1089,7 +1127,8 @@ class $AbstractRule extends $Rule {
     infixRight(precedence, extend) { this.operators.push([precedence, precedence, extend]); }
     postfix(precedence, extend) { this.operators.push([precedence, precedence, extend]); }
     run(scope, precedence) {
-        return scope.climb(this, precedence);
+        if (this.recovery === null) return scope.climb(this, precedence);
+        return scope.recover(this.recovery, () => scope.climb(this, precedence));
     }
 }
 
@@ -1139,6 +1178,10 @@ class $Label {
         if (!this.isSet) throw new ForgeError("label '" + this.name + "' was not matched");
         return this.value;
     }
+    /** The value, or null if the label was not matched (in a recovery). */
+    orNull() {
+        return this.isSet ? this.value : null;
+    }
 }
 
 const $WORD = /[\p{L}\p{N}_]/u;
@@ -1163,6 +1206,10 @@ class $ParseScope {
         this.furthest = -1;
         this.expected = [];
         this.operators = [];
+        this.recovering = false; // whether recover applies: in Lang.ruleWithErrors(src)
+        this.lookahead = 0;      // inside lookaheads nothing is recovered
+        this.pending = null;     // the error of the committed mismatch being thrown
+        this.errors = [];        // the errors recovered from, in the order of the input
     }
 
     // ---- text
@@ -1268,13 +1315,19 @@ class $ParseScope {
         throw $MISMATCH;
     }
 
+    /** Back to start, forgetting the errors after the first errorCount. */
+    backtrack(start, errorCount) {
+        this.pos = start;
+        if (this.errors.length > errorCount) this.errors.length = errorCount;
+    }
+
     optional(body) {
-        const start = this.pos;
+        const start = this.pos, errorCount = this.errors.length;
         try {
             return body();
         } catch (e) {
             $rethrow(e);
-            this.pos = start;
+            this.backtrack(start, errorCount);
             return null;
         }
     }
@@ -1282,12 +1335,12 @@ class $ParseScope {
     many(body) {
         const result = [];
         for (;;) {
-            const start = this.pos;
+            const start = this.pos, errorCount = this.errors.length;
             try {
                 result.push(body());
             } catch (e) {
                 $rethrow(e);
-                this.pos = start;
+                this.backtrack(start, errorCount);
                 return result;
             }
             if (this.pos === start) return result;
@@ -1306,49 +1359,106 @@ class $ParseScope {
     }
 
     andP(body) {
-        const start = this.pos;
-        try {
-            body();
-        } finally {
-            this.pos = start;
-        }
+        if (!this.lookingAt(body)) throw $MISMATCH;
         return null;
     }
 
     notP(description, body) {
-        const start = this.pos;
-        let matched;
-        try {
-            body();
-            matched = true;
-        } catch (e) {
-            $rethrow(e);
-            matched = false;
-        } finally {
-            this.pos = start;
-        }
-        if (matched) this.fail("not " + description);
+        if (this.lookingAt(body)) this.fail("not " + description);
         return null;
     }
 
+    /** Whether body matches here; consumes nothing, recovers nothing. */
+    lookingAt(body) {
+        const start = this.pos, errorCount = this.errors.length;
+        this.lookahead++;
+        try {
+            body();
+            return true;
+        } catch (e) {
+            if (e !== $MISMATCH && e !== $COMMITTED) throw e;
+            return false;
+        } finally {
+            this.lookahead--;
+            this.backtrack(start, errorCount);
+        }
+    }
+
     oneOf(...alternatives) {
-        const start = this.pos;
+        const start = this.pos, errorCount = this.errors.length;
         for (const alternative of alternatives) {
             try {
                 return alternative();
             } catch (e) {
                 $rethrow(e);
-                this.pos = start;
+                this.backtrack(start, errorCount);
             }
         }
         throw $MISMATCH;
     }
 
-    /** A sequence: the parsers run in order; items are [parse, label or null]. */
-    seq(items, valueIndex) {
+    /** An item after a pin: its mismatch is committed, an error. */
+    pinned(body) {
+        try {
+            return body();
+        } catch (e) {
+            $rethrow(e);
+            this.pending = this.currentError();
+            throw $COMMITTED;
+        }
+    }
+
+    /**
+     * Parses body; on a committed mismatch in it (when recovering), records the error, skips input while the
+     * condition of the recovery holds, parses its then and returns what it produces.
+     */
+    recover(recovery, body) {
+        try {
+            return body();
+        } catch (e) {
+            if (e !== $COMMITTED || !this.recovering || this.lookahead > 0 || this.pending === null) throw e;
+            const error = this.pending;
+            const at = this.pos, errorCount = this.errors.length;
+            this.errors.push(error);
+            this.furthest = -1;
+            this.expected = [];
+            while (this.pos < this.size && this.lookingAt(() => recovery.cond(this)) !== recovery.negate) this.skipUnit();
+            if (recovery.then !== null) {
+                try {
+                    recovery.then(this);
+                } catch (e2) {
+                    $rethrow(e2);
+                    this.backtrack(at, errorCount);
+                    this.pending = error;
+                    throw $COMMITTED;
+                }
+            }
+            this.pending = null;
+            return recovery.produce(this, error);
+        }
+    }
+
+    /** Skips what a recovery skips at once: a word, or another character (a byte of binary input). */
+    skipUnit() {
+        this.skipIgnored();
+        if (this.pos >= this.size) return;
+        if (this.data !== null) {
+            this.pos = (Math.floor(this.pos / 8) + 1) * 8;
+            return;
+        }
+        if ($wordChar(this.text[this.pos])) {
+            while (this.pos < this.text.length && $wordChar(this.text[this.pos])) this.pos++;
+        } else {
+            this.pos++;
+        }
+    }
+
+    /** A sequence: the parsers run in order; items are [parse, label or null]; those from pin on are pinned. */
+    seq(items, valueIndex, pin = null) {
         const values = [];
-        for (const [parse, label] of items) {
-            const v = parse();
+        for (let i = 0; i < items.length; i++) {
+            const [parse, label] = items[i];
+            const v = pin !== null && i >= pin ? this.pinned(parse) : parse();
             if (label !== null) label.set(v);
             values.push(v);
         }
@@ -1375,7 +1485,7 @@ class $ParseScope {
     }
 
     climb(rule, minPrecedence) {
-        const start = this.pos;
+        const start = this.pos, errorCount = this.errors.length;
         let left = $MISSING;
         for (const [, operandPrecedence, parse] of rule.alternatives) {
             try {
@@ -1384,7 +1494,7 @@ class $ParseScope {
                 break;
             } catch (e) {
                 $rethrow(e);
-                this.pos = start;
+                this.backtrack(start, errorCount);
             }
         }
         if (left === $MISSING) {
@@ -1395,7 +1505,7 @@ class $ParseScope {
             let extendedAny = false;
             for (const [precedence, operandPrecedence, extend] of rule.operators) {
                 if (precedence < minPrecedence) continue;
-                const before = this.pos;
+                const before = this.pos, errorsBefore = this.errors.length;
                 try {
                     const current = left;
                     const extended = this.inOperator(rule, operandPrecedence, () => extend(this, current));
@@ -1406,7 +1516,7 @@ class $ParseScope {
                     break;
                 } catch (e) {
                     $rethrow(e);
-                    this.pos = before;
+                    this.backtrack(before, errorsBefore);
                 }
             }
             if (!extendedAny) return left;
@@ -1428,27 +1538,38 @@ class $ParseScope {
             }
             if (!m.ok) throw $MISMATCH;
             this.pos = m.end;
+            for (const e of m.errors) this.errors.push(e);
             return m.value;
         }
         const frame = {};
-        m = { ok: false, value: null, end: start, head: frame };
+        // errors: those recovered from while parsing value, replayed when the result is reused
+        m = { ok: false, value: null, end: start, head: frame, errors: [] };
         this.memo.set(key, m);
         this.stack.push(frame);
         this.operators.push(null);
+        const errorCount = this.errors.length;
         try {
-            this.attempt(rule, precedence, start, m);
+            this.attempt(rule, precedence, start, m, errorCount);
             if (this.leftRecursive.has(frame)) {
                 while (m.ok) {
                     const value = m.value;
                     const end = m.end;
-                    if (!this.attempt(rule, precedence, start, m) || m.end <= end) {
+                    const grown = m.errors;
+                    if (!this.attempt(rule, precedence, start, m, errorCount) || m.end <= end) {
                         m.ok = true;
                         m.value = value;
                         m.end = end;
+                        m.errors = grown;
+                        this.backtrack(start, errorCount);
+                        for (const e of grown) this.errors.push(e);
                         break;
                     }
                 }
             }
+        } catch (e) {
+            // a committed mismatch is not memoized: the next attempt here fails the same way, and reports the error again
+            if (e === $COMMITTED) this.memo.delete(key);
+            throw e;
         } finally {
             this.operators.pop();
             this.stack.pop();
@@ -1466,15 +1587,17 @@ class $ParseScope {
         return m.value;
     }
 
-    attempt(rule, precedence, start, into) {
-        this.pos = start;
+    attempt(rule, precedence, start, into, errorCount) {
+        this.backtrack(start, errorCount);
         try {
             into.value = rule.run(this, precedence);
             into.end = this.pos;
             into.ok = true;
+            into.errors = this.errors.slice(errorCount);
         } catch (e) {
             $rethrow(e);
             into.ok = false;
+            this.backtrack(start, errorCount);
         }
         return into.ok;
     }
@@ -1518,48 +1641,104 @@ class $ParseScope {
     parseAll(rule) {
         try {
             const result = this.apply(rule);
-            this.skipIgnored();
-            if (this.pos === this.size) return result;
-            if (this.pos > this.furthest) {
-                this.furthest = this.pos;
-                this.expected = [];
-            }
-            if (this.pos === this.furthest && !this.expected.includes("end of input")) this.expected.push("end of input");
+            if (this.atEnd()) return result;
         } catch (e) {
+            if (e === $COMMITTED) throw this.exception(this.pending);
             $rethrow(e);
         }
-        throw this.error();
+        throw this.exception(this.currentError());
     }
 
-    error() {
+    /** Parses all input with rule, recovering from errors where the grammar says how. */
+    parseAllWithErrors(rule) {
+        this.recovering = true;
+        let value;
+        try {
+            value = this.apply(rule);
+            if (!this.atEnd()) this.errors.push(this.currentError());
+        } catch (e) {
+            if (e === $COMMITTED) {
+                this.errors.push(this.pending);
+            } else {
+                $rethrow(e);
+                this.errors.push(this.currentError());
+            }
+            value = null;
+        }
+        return new ParseResult(value, this.errors.slice());
+    }
+
+    /** Whether all input was read (after ignored text); otherwise, the end of input is expected here. */
+    atEnd() {
+        this.skipIgnored();
+        if (this.pos === this.size) return true;
+        if (this.pos > this.furthest) {
+            this.furthest = this.pos;
+            this.expected = [];
+        }
+        if (this.pos === this.furthest && !this.expected.includes("end of input")) this.expected.push("end of input");
+        return false;
+    }
+
+    /** The error at the furthest position reached: what was expected there and what was found. */
+    currentError() {
         const at = Math.max(this.furthest, 0);
         const described = this.expected.join(" or ");
-        const prefix = this.source === null ? "" : this.source + ":";
         if (this.data === null) {
-            const found = at < this.text.length ? "'" + this.text[at] + "'" : "end of input";
-            const line = this.lineOf(at);
-            const column = this.columnOf(at);
-            return new ParseException(prefix + line + ":" + column + ": expected " + described + ", found " + found,
-                at, line, column, this.expected.slice(), this.source);
+            // what was found: a word, or a character
+            let length = at < this.text.length ? 1 : 0;
+            if (length === 1 && $wordChar(this.text[at])) while (at + length < this.text.length && $wordChar(this.text[at + length])) length++;
+            const text = this.text.substring(at, at + length);
+            const found = length > 0 ? "'" + text + "'" : "end of input";
+            const span = new Span(this.source, this.lineOf(at), this.columnOf(at), at, length, text);
+            return new ParseError("expected " + described + ", found " + found, span, this.expected.slice());
         }
+        const byte = Math.floor(at / 8);
+        const found = byte < this.data.length ? "0x" + this.data[byte].toString(16).toUpperCase().padStart(2, "0") : "end of input";
+        return new ParseError("expected " + described + ", found " + found, new Span(this.source, 0, 0, at, 0, ""), this.expected.slice());
+    }
+
+    exception(error) {
+        const prefix = this.source === null ? "" : this.source + ":";
+        const span = error.span;
+        if (this.data === null) {
+            return new ParseException(prefix + span.line + ":" + span.column + ": " + error.message,
+                span.offset, span.line, span.column, error.expected.slice(), this.source);
+        }
+        const at = span.offset;
         const byte = Math.floor(at / 8);
         const bit = at % 8;
         const where = bit === 0 ? "byte " + byte : "byte " + byte + ", bit " + bit;
-        const found = byte < this.data.length ? "0x" + this.data[byte].toString(16).toUpperCase().padStart(2, "0") : "end of input";
-        return new ParseException(prefix + where + ": expected " + described + ", found " + found, at, 0, 0, this.expected.slice(), this.source);
+        return new ParseException(prefix + where + ": " + error.message, at, 0, 0, error.expected.slice(), this.source);
     }
 }
 
-function $parseText(rule, text, skip, keywords, source) {
-    return new $ParseScope(text, null, skip, keywords, source == null ? null : source).parseAll(rule);
+function $textScope(text, skip, keywords, source) {
+    return new $ParseScope(text, null, skip, keywords, source == null ? null : source);
 }
 
 /** Binary input: a list of ints, a Uint8Array or an ArrayBuffer. */
-function $parseBinary(rule, input, skip, keywords, source) {
+function $binaryScope(input, skip, keywords, source) {
     const data = input instanceof ArrayBuffer ? new Uint8Array(input) : Uint8Array.from(input, b => b & 0xFF);
     let text = "";
     for (let i = 0; i < data.length; i += 8192) text += String.fromCharCode.apply(null, data.subarray(i, i + 8192));
-    return new $ParseScope(text, data, skip, keywords, source == null ? null : source).parseAll(rule);
+    return new $ParseScope(text, data, skip, keywords, source == null ? null : source);
+}
+
+function $parseText(rule, text, skip, keywords, source) {
+    return $textScope(text, skip, keywords, source).parseAll(rule);
+}
+
+function $parseBinary(rule, input, skip, keywords, source) {
+    return $binaryScope(input, skip, keywords, source).parseAll(rule);
+}
+
+function $parseTextWithErrors(rule, text, skip, keywords, source) {
+    return $textScope(text, skip, keywords, source).parseAllWithErrors(rule);
+}
+
+function $parseBinaryWithErrors(rule, input, skip, keywords, source) {
+    return $binaryScope(input, skip, keywords, source).parseAllWithErrors(rule);
 }
 
 // ==== end of Forge runtime =========================================================================

@@ -111,6 +111,10 @@ fun main(args: Array<String>) {
 }
 ```
 
+The parser stops at the first syntax error. A grammar can also say how to go on after one, so that a compiler reports
+all of them, or an editor gets a tree of a file the user is typing: see
+[Error recovery](../reference/parsers.md#error-recovery).
+
 Save a program as `three.pocket`:
 
 ```

@@ -712,6 +712,11 @@ class Attr private constructor(context: Context) {
                 // an abstract rule: needs alternatives
                 val hasAlternatives = typeMap.parserRuleImpls[sym.parser].orEmpty().any { it.name == sym.name }
                 if (!hasAlternatives) log.diag(abstractRuleWithoutAlternatives(ctx.ruleName.span, "${sym.parser.name}.${sym.name}"))
+                ctx.recovery()?.let { recovery ->
+                    currentParser = sym.parser
+                    withReceiver(sym.parser.type) { checkRecovery(recovery, sym.returnType, emptyList()) }
+                    currentParser = null
+                }
                 return null
             }
             if (abstract != null && !types.isAssignable(abstract.returnType, sym.returnType)) {
@@ -732,8 +737,35 @@ class Attr private constructor(context: Context) {
                 }
             }
             ctx.operatorSpec()?.let { checkOperator(ctx, it, sym, abstract) }
+            ctx.recovery()?.let { recovery ->
+                // the labels of the option, if there is only one: each may not have been parsed
+                @Suppress("UNCHECKED_CAST")
+                val labels = ctx.parserRuleOption().singleOrNull()?.let { TreeAttributes.attributes[it]?.get("labels") as? List<VarSymbol> }.orEmpty()
+                withReceiver(sym.parser.type) { checkRecovery(recovery, abstract?.returnType ?: sym.returnType, labels) }
+            }
             currentParser = null
             return null
+        }
+
+        /**
+         * `recover while !(';' | 'end') then ';'? { BadStmt(error.message, name) }`: the lookahead and what is
+         * consumed after it are parsing expressions, the producer has the [labels] of the option (as optional values)
+         * and `error`, and makes a [type].
+         */
+        private fun checkRecovery(ctx: ForgeParser.RecoveryContext, type: Type, labels: List<VarSymbol>) {
+            withChildScope { ctx.cond.accept(this) }
+            ctx.then?.let { then -> withChildScope { then.accept(this) } }
+            withChildScope {
+                val recovered = labels.map {
+                    val optional = if (it.type is OptionalType || it.type == ErrorType) it.type else OptionalType(it.type)
+                    VarSymbol(it.name, optional, it.span)
+                }
+                for (label in recovered) env.value.scope.enter(label)
+                env.value.scope.enter(VarSymbol("error", ComplexType(PARSE_ERROR), ctx.producer.span))
+                ctx.attach("labels", recovered)
+                val produced = withExpected(type) { ctx.producer.attribType() }
+                if (produced != ErrorType && !types.isAssignable(type, produced)) log.diag(typeMismatch(ctx.producer.span, type, produced))
+            }
         }
 
         /**
@@ -1690,6 +1722,9 @@ class Attr private constructor(context: Context) {
          */
         override fun visitParserSequence(ctx: ForgeParser.ParserSequenceContext): Type? {
             val items = ctx.parserLabeled()
+            // 'let' ^ name: ident: the items after the first pin are committed
+            val pin = ctx.children.indexOfFirst { it is ForgeParser.ParserPinContext }
+            if (pin >= 0) ctx.attach("pin", ctx.children.take(pin).count { it is ForgeParser.ParserLabeledContext })
             val types = items.map { it.accept(this) }
             if (types.any { it is ErrorType }) return ErrorType
             val unlabeled = items.indices.filter { items[it].label == null && items[it].predicate == null }

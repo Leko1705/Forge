@@ -81,6 +81,8 @@ struct PortRef { V node; V port; };
 constexpr int EXIT_KIND = -1;
 constexpr int SYNTHETIC_KIND = -2;
 constexpr int SPAN_RID = -1;
+constexpr int PARSE_ERROR_RID = -2;
+constexpr int PARSE_RESULT_RID = -3;
 
 inline std::vector<std::string>& kind_names() { static std::vector<std::string> names; return names; }
 inline int64_t next_id() { static int64_t counter = 0; return ++counter; }
@@ -273,6 +275,7 @@ inline std::string show(const V& v) {
         case V::REC: {
             Rec& r = v.as<Rec>();
             if (r.rid == SPAN_RID) return (r.fields[0].is_null() ? "" : show(r.fields[0]) + ":") + show(r.fields[1]) + ":" + show(r.fields[2]);
+            if (r.rid == PARSE_ERROR_RID) return show(r.fields[1]) + ": " + show(r.fields[0]);
             if (r.item && r.fields.empty()) return r.name;
             std::string s = r.name + "(";
             for (size_t k = 0; k < r.fields.size(); k++) { if (k) s += ", "; s += r.names[k] + "=" + show(r.fields[k]); }
@@ -1043,6 +1046,16 @@ inline V new_span(V source, V line, V column, V offset, V length, V text) {
 }
 inline V span_of(const V& v) { return v.tag == V::NODE ? v.as<Node>().span : V(); }
 
+/** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
+inline V new_parse_error(V message, V span, V expected) {
+    return new_rec(PARSE_ERROR_RID, "ParseError", {"message", "span", "expected"}, false, {std::move(message), std::move(span), std::move(expected)});
+}
+
+/** What Lang.ruleWithErrors(src) returns: the tree with error nodes (null if the input could not be recovered), the errors. */
+inline V new_parse_result(V value, V errors) {
+    return new_rec(PARSE_RESULT_RID, "ParseResult", {"value", "errors"}, false, {std::move(value), std::move(errors)});
+}
+
 // ---- regular expressions --------------------------------------------------------------------
 
 /** A program of the backtracking matcher (see RegexProgram in Forge): triples op a b. */
@@ -1116,12 +1129,17 @@ struct ParseException : std::runtime_error {
 
 struct Mismatch {};
 
+/** A mismatch after a pin: no alternative is tried, the innermost recover handles it. */
+struct Committed {};
+
 struct Label {
     std::string name;
     bool set = false;
     V value;
     explicit Label(std::string n) : name(std::move(n)) {}
     V get() const { if (!set) fail("label '" + name + "' was not matched"); return value; }
+    /** The value, or null if the label was not matched (in a recovery). */
+    V or_null() const { return set ? value : V(); }
 };
 
 struct Terminal { Regex re; bool has_literal; std::string literal; std::string display; };
@@ -1129,6 +1147,13 @@ struct Bits { std::vector<bool> bits; std::string display; };
 
 struct PScope;
 struct Rule;
+
+/** recover while cond then then { produce }: see PScope::recover. */
+struct Recovery {
+    bool negate;
+    std::function<V(PScope&)> cond, then;
+    std::function<V(PScope&, const V&)> produce;
+};
 struct Alt {
     int precedence;
     int operand;   // -2147483648: none
@@ -1141,6 +1166,8 @@ struct Rule {
     int id = static_cast<int>(next_id());
     std::function<V(PScope&)> body;
     std::vector<Alt> alternatives, operators;
+    /** Of an abstract rule: what it becomes when one of its alternatives fails after a pin. */
+    Recovery* recovery = nullptr;
     void on(std::function<V(PScope&)> p) { alternatives.push_back({2147483647, INT32_MIN, std::move(p), nullptr}); }
     void prefix(int prec, std::function<V(PScope&)> p) { alternatives.push_back({prec, prec, std::move(p), nullptr}); }
     void infix_left(int prec, std::function<V(PScope&, const V&)> e) { operators.push_back({prec, prec + 1, nullptr, std::move(e)}); }
@@ -1148,7 +1175,11 @@ struct Rule {
     void postfix(int prec, std::function<V(PScope&, const V&)> e) { operators.push_back({prec, prec, nullptr, std::move(e)}); }
 };
 
-struct Memo { bool ok; V value; long end; long head; };
+struct Memo {
+    bool ok; V value; long end; long head;
+    /** The errors recovered from while parsing value: replayed when the result is reused. */
+    std::vector<V> errors;
+};
 
 inline bool word_char(unsigned char c) { return word_byte(c) || c >= 128; }
 
@@ -1166,6 +1197,10 @@ struct PScope {
     std::vector<std::string> expected;
     std::vector<std::pair<Rule*, int>> operators;   // rule null: inside a rule
     long frames = 0;
+    bool recovering = false;   // whether recover applies: in Lang.ruleWithErrors(src)
+    int lookahead = 0;         // inside lookaheads nothing is recovered
+    V pending;                 // the error of the committed mismatch being thrown
+    std::vector<V> errors;     // the errors recovered from, in the order of the input
 
     PScope(std::string t, bool bin, const Regex* sk, const std::vector<std::string>* kw)
         : text(std::move(t)), binary(bin), skip(sk), keywords(kw), unit(bin ? 8 : 1), size(static_cast<long>(text.size()) * unit) {}
@@ -1247,15 +1282,23 @@ struct PScope {
         return L(r);
     }
 
+    /** Back to start, forgetting the errors after the first error_count. */
+    void backtrack(long start, size_t error_count) {
+        pos = start;
+        if (errors.size() > error_count) errors.resize(error_count);
+    }
+
     template <class F> V optional(F body) {
         long start = pos;
-        try { return body(); } catch (const Mismatch&) { pos = start; return V(); }
+        size_t error_count = errors.size();
+        try { return body(); } catch (const Mismatch&) { backtrack(start, error_count); return V(); }
     }
     template <class F> V many(F body) {
         List r;
         while (true) {
             long start = pos;
-            try { r.push_back(body()); } catch (const Mismatch&) { pos = start; return L(r); }
+            size_t error_count = errors.size();
+            try { r.push_back(body()); } catch (const Mismatch&) { backtrack(start, error_count); return L(r); }
             if (pos == start) return L(r);
         }
     }
@@ -1272,30 +1315,77 @@ struct PScope {
         return L(r);
     }
     template <class F> V and_(F body) {
-        long start = pos;
-        try { body(); } catch (...) { pos = start; throw; }
-        pos = start;
+        if (!looking_at(body)) throw Mismatch();
         return V();
     }
     template <class F> V not_(const std::string& description, F body) {
-        long start = pos;
-        bool matched = true;
-        try { body(); } catch (const Mismatch&) { matched = false; }
-        pos = start;
-        if (matched) mismatch("not " + description);
+        if (looking_at(body)) mismatch("not " + description);
         return V();
+    }
+    /** Whether body matches here; consumes nothing, recovers nothing. */
+    template <class F> bool looking_at(F body) {
+        long start = pos;
+        size_t error_count = errors.size();
+        lookahead++;
+        bool matched = true;
+        try { body(); }
+        catch (const Mismatch&) { matched = false; }
+        catch (const Committed&) { matched = false; }
+        catch (...) { lookahead--; backtrack(start, error_count); throw; }
+        lookahead--;
+        backtrack(start, error_count);
+        return matched;
     }
     V one_of(std::initializer_list<std::function<V()>> alternatives) {
         long start = pos;
+        size_t error_count = errors.size();
         for (auto& a : alternatives) {
-            try { return a(); } catch (const Mismatch&) { pos = start; }
+            try { return a(); } catch (const Mismatch&) { backtrack(start, error_count); }
         }
         throw Mismatch();
     }
-    V seq(std::initializer_list<std::pair<std::function<V()>, Label*>> parts, int value_index) {
+    /** An item after a pin: its mismatch is committed, an error. */
+    template <class F> V pinned(F body) {
+        try { return body(); } catch (const Mismatch&) { pending = current_error(); throw Committed(); }
+    }
+    /**
+     * Parses body; on a committed mismatch in it (when recovering), records the error, skips input while the
+     * condition of the recovery holds, parses its then and returns what it produces.
+     */
+    template <class F> V recover(const Recovery& recovery, F body) {
+        try {
+            return body();
+        } catch (const Committed&) {
+            if (!recovering || lookahead > 0 || pending.is_null()) throw;
+            V error = pending;
+            long at = pos;
+            size_t error_count = errors.size();
+            errors.push_back(error);
+            furthest = -1;
+            expected.clear();
+            while (pos < size && looking_at([&] { return recovery.cond(*this); }) != recovery.negate) skip_unit();
+            if (recovery.then) {
+                try { recovery.then(*this); }
+                catch (const Mismatch&) { backtrack(at, error_count); pending = error; throw Committed(); }
+            }
+            pending = V();
+            return recovery.produce(*this, error);
+        }
+    }
+    /** Skips what a recovery skips at once: a word, or another character (a byte of binary input). */
+    void skip_unit() {
+        pos = skip_from(pos);
+        if (pos >= size) return;
+        if (binary) { pos = (pos / 8 + 1) * 8; return; }
+        long n = static_cast<long>(text.size());
+        if (word_char(text[pos])) { while (pos < n && word_char(text[pos])) pos++; }
+        else pos++;
+    }
+    V seq(std::initializer_list<std::pair<std::function<V()>, Label*>> parts, int value_index, int pin = -1) {
         List values;
+        int k = 0;
         for (auto& part : parts) {
-            V x = part.first();
+            V x = pin >= 0 && k++ >= pin ? pinned(part.first) : part.first();
             if (part.second != nullptr) { part.second->value = x; part.second->set = true; }
             values.push_back(x);
         }
@@ -1367,6 +1457,7 @@ struct PScope {
 
     V climb(Rule& r, int min_precedence) {
         long start = pos;
+        size_t error_count = errors.size();
         V left;
         bool found = false;
         for (auto& a : r.alternatives) {
@@ -1376,7 +1467,7 @@ struct PScope {
                 found = true;
                 break;
             } catch (const Mismatch&) {
-                pos = start;
+                backtrack(start, error_count);
             }
         }
         if (!found) {
@@ -1388,6 +1479,7 @@ struct PScope {
             for (auto& op : r.operators) {
                 if (op.precedence < min_precedence) continue;
                 long before = pos;
+                size_t errors_before = errors.size();
                 try {
                     V current = left;
                     V extended = in_operator(r, op.operand, [&] { return op.extend(*this, current); });
@@ -1397,23 +1489,29 @@ struct PScope {
                     extended_any = true;
                     break;
                 } catch (const Mismatch&) {
-                    pos = before;
+                    backtrack(before, errors_before);
                 }
             }
             if (!extended_any) return left;
         }
     }
 
-    V run(Rule& r, int precedence) { return r.abstract ? climb(r, precedence) : r.body(*this); }
+    V run(Rule& r, int precedence) {
+        if (!r.abstract) return r.body(*this);
+        if (r.recovery == nullptr) return climb(r, precedence);
+        return recover(*r.recovery, [&] { return climb(r, precedence); });
+    }
 
-    bool attempt(Rule& r, int precedence, long start, Memo& into) {
-        pos = start;
+    bool attempt(Rule& r, int precedence, long start, Memo& into, size_t error_count) {
+        backtrack(start, error_count);
         try {
             into.value = run(r, precedence);
             into.end = pos;
             into.ok = true;
+            into.errors.assign(errors.begin() + static_cast<long>(error_count), errors.end());
         } catch (const Mismatch&) {
             into.ok = false;
+            backtrack(start, error_count);
         }
         return into.ok;
     }
@@ -1430,6 +1528,7 @@ struct PScope {
             }
             if (!m.ok) throw Mismatch();
             pos = m.end;
+            errors.insert(errors.end(), m.errors.begin(), m.errors.end());
             return m.value;
         }
         long frame = ++frames;
@@ -1445,17 +1544,21 @@ struct PScope {
             involved.erase(frame);
         };
         Memo result;
+        size_t error_count = errors.size();
         try {
             Memo m = memo[key];
-            attempt(r, precedence, start, m);
+            attempt(r, precedence, start, m, error_count);
             memo[key] = m;
             if (left_recursive.count(frame)) {
                 while (m.ok) {
                     V value = m.value;
                     long end = m.end;
+                    std::vector<V> grown = m.errors;
                     memo[key] = m;
-                    if (!attempt(r, precedence, start, m) || m.end <= end) {
-                        m.ok = true; m.value = value; m.end = end;
+                    if (!attempt(r, precedence, start, m, error_count) || m.end <= end) {
+                        m.ok = true; m.value = value; m.end = end; m.errors = grown;
+                        backtrack(start, error_count);
+                        errors.insert(errors.end(), grown.begin(), grown.end());
                         memo[key] = m;
                         break;
                     }
@@ -1464,6 +1567,11 @@ struct PScope {
             }
             result = m;
             cleanup();
+        } catch (const Committed&) {
+            // not memoized: the next attempt here fails the same way, and reports the error again
+            cleanup();
+            memo.erase(key);
+            throw;
         } catch (...) {
             cleanup();
             throw;
@@ -1474,49 +1582,106 @@ struct PScope {
         return result.value;
     }
 
-    ParseException error() {
+    /** The error at the furthest position reached: what was expected there and what was found. */
+    V current_error() {
         long at = std::max(furthest, 0L);
         std::string described;
-        for (size_t k = 0; k < expected.size(); k++) { if (k) described += " or "; described += expected[k]; }
+        List exp;
+        for (size_t k = 0; k < expected.size(); k++) { if (k) described += " or "; described += expected[k]; exp.push_back(S(expected[k])); }
+        long n = static_cast<long>(text.size());
         if (!binary) {
-            std::string found = at < static_cast<long>(text.size()) ? std::string("'") + text[at] + "'" : "end of input";
-            long line = line_of(at), column = column_of(at);
-            return ParseException(std::to_string(line) + ":" + std::to_string(column) + ": expected " + described + ", found " + found, at, line, column, expected);
+            // what was found: a word, or a character
+            long length = at < n ? 1 : 0;
+            if (length == 1 && word_char(text[at])) while (at + length < n && word_char(text[at + length])) length++;
+            std::string found = length > 0 ? "'" + text.substr(at, length) + "'" : "end of input";
+            V span = new_span(V(), I(line_of(at)), I(column_of(at)), I(at), I(length), S(text.substr(std::min(at, n), length)));
+            return new_parse_error(S("expected " + described + ", found " + found), span, L(exp));
         }
-        long b = at / 8, bit = at % 8;
-        std::string where = bit == 0 ? "byte " + std::to_string(b) : "byte " + std::to_string(b) + ", bit " + std::to_string(bit);
+        long b = at / 8;
         char hex[8];
-        std::snprintf(hex, sizeof hex, "0x%02X", b < static_cast<long>(text.size()) ? static_cast<unsigned char>(text[b]) : 0);
-        std::string found = b < static_cast<long>(text.size()) ? hex : "end of input";
-        return ParseException(where + ": expected " + described + ", found " + found, at, 0, 0, expected);
+        std::snprintf(hex, sizeof hex, "0x%02X", b < n ? static_cast<unsigned char>(text[b]) : 0);
+        std::string found = b < n ? hex : "end of input";
+        return new_parse_error(S("expected " + described + ", found " + found), new_span(V(), I(0), I(0), I(at), I(0), S("")), L(exp));
+    }
+
+    ParseException exception(const V& error) {
+        Rec& e = error.as<Rec>();
+        Rec& span = e.fields[1].as<Rec>();
+        std::vector<std::string> exp;
+        for (auto& x : items(e.fields[2])) exp.push_back(str_of(x));
+        std::string message = str_of(e.fields[0]);
+        long at = int_of(span.fields[3]);
+        if (!binary) {
+            long line = int_of(span.fields[1]), column = int_of(span.fields[2]);
+            return ParseException(std::to_string(line) + ":" + std::to_string(column) + ": " + message, at, line, column, exp);
+        }
+        long bit = at % 8;
+        std::string where = bit == 0 ? "byte " + std::to_string(at / 8) : "byte " + std::to_string(at / 8) + ", bit " + std::to_string(bit);
+        return ParseException(where + ": " + message, at, 0, 0, exp);
+    }
+
+    /** Whether all input was read (after ignored text); otherwise, the end of input is expected here. */
+    bool at_end() {
+        pos = skip_from(pos);
+        if (pos == size) return true;
+        if (pos > furthest) { furthest = pos; expected.clear(); }
+        if (pos == furthest) {
+            bool known = false;
+            for (auto& e : expected) if (e == "end of input") known = true;
+            if (!known) expected.push_back("end of input");
+        }
+        return false;
     }
 
     V parse_all(Rule& r) {
         try {
             V result = apply(r);
-            pos = skip_from(pos);
-            if (pos == size) return result;
-            if (pos > furthest) { furthest = pos; expected.clear(); }
-            if (pos == furthest) {
-                bool known = false;
-                for (auto& e : expected) if (e == "end of input") known = true;
-                if (!known) expected.push_back("end of input");
-            }
+            if (at_end()) return result;
         } catch (const Mismatch&) {
+        } catch (const Committed&) {
+            throw exception(pending);
         }
-        throw error();
+        throw exception(current_error());
+    }
+
+    /** Parses all input with r, recovering from errors where the grammar says how. */
+    V parse_all_with_errors(Rule& r) {
+        recovering = true;
+        V value;
+        try {
+            value = apply(r);
+            if (!at_end()) errors.push_back(current_error());
+        } catch (const Mismatch&) {
+            errors.push_back(current_error());
+            value = V();
+        } catch (const Committed&) {
+            errors.push_back(pending);
+            value = V();
+        }
+        return new_parse_result(value, L(List(errors.begin(), errors.end())));
     }
 };
 
+inline std::string binary_text(const V& input) {
+    std::string bytes;
+    for (auto& b : items(input)) bytes += static_cast<char>(int_of(b) & 0xFF);
+    return bytes;
+}
 inline V parse_text(Rule& r, const Regex* skip, const std::vector<std::string>* keywords, const V& input) {
     PScope s(str_of(input), false, skip, keywords);
     return s.parse_all(r);
 }
 inline V parse_binary(Rule& r, const Regex* skip, const std::vector<std::string>* keywords, const V& input) {
-    std::string bytes;
-    for (auto& b : items(input)) bytes += static_cast<char>(int_of(b) & 0xFF);
-    PScope s(bytes, true, skip, keywords);
+    PScope s(binary_text(input), true, skip, keywords);
     return s.parse_all(r);
+}
+inline V parse_text_with_errors(Rule& r, const Regex* skip, const std::vector<std::string>* keywords, const V& input) {
+    PScope s(str_of(input), false, skip, keywords);
+    return s.parse_all_with_errors(r);
+}
+inline V parse_binary_with_errors(Rule& r, const Regex* skip, const std::vector<std::string>* keywords, const V& input) {
+    PScope s(binary_text(input), true, skip, keywords);
+    return s.parse_all_with_errors(r);
 }
 
 template <class F> V match_cases(const V& subject, std::initializer_list<std::function<V()>> cases, F alt) {

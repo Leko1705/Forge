@@ -500,6 +500,94 @@ fun binary(): List<str> = [
 ]
 fun headerText(h: Header): str = h.version.text() + " " + strs(h.flags.map { b(it) }) + " " + h.kind.text() + " " + h.delta.text() + " " + h.name + " " + ints(h.data)
 
+// ---- error recovery --------------------------------------------------------------------------------
+
+node RProg(stmts: List<RStmt>)
+node RStmt
+node RLet(name: str, value: RExpr): RStmt
+node RPrint(value: RExpr): RStmt
+node RWhile(cond: RExpr, body: List<RStmt>): RStmt
+node RBad(message: str, name: str?): RStmt
+node RExpr
+node RNum(value: int): RExpr
+node RVar(name: str): RExpr
+node RBin(op: str, l: RExpr, r: RExpr): RExpr
+node RCall(name: str, args: List<RExpr>): RExpr
+node RBadExpr(message: str): RExpr
+
+syn RStmt.rshow: str
+syn RLet.rshow: str = "let " + this.name + " = " + this.value.rshow
+syn RPrint.rshow: str = "print " + this.value.rshow
+syn RWhile.rshow: str = "while " + this.cond.rshow + " [" + strs(this.body.map { it.rshow }) + "]"
+syn RBad.rshow: str = "bad " + (this.name ?: "-")
+syn RExpr.rshow: str
+syn RNum.rshow: str = this.value.text()
+syn RVar.rshow: str = this.name
+syn RBin.rshow: str = "(" + this.l.rshow + this.op + this.r.rshow + ")"
+syn RCall.rshow: str = this.name + "(" + strs(this.args.map { it.rshow }) + ")"
+syn RBadExpr.rshow: str = "?"
+
+parser Rec skip '(\s|//[^\n]*)+' keywords 'let' 'print' 'while' 'do' 'end'
+
+rule Rec.program: RProg -> stmts: stmt* { RProg(stmts) }
+// a statement is committed after its keyword; a broken one is skipped up to the next statement
+rule Rec.stmt: RStmt
+    recover while !(';' | 'end' | 'let' | 'print' | 'while') then ';'? { RBad(error.message, null) }
+rule Rec.stmt: RLet -> 'let' ^ name: ident '=' value: expr ';' { RLet(name, value) }
+    recover while !(';' | 'end' | 'let' | 'print' | 'while') then ';'? { RBad(error.message, name) }
+rule Rec.stmt: RPrint -> 'print' ^ value: expr ';' { RPrint(value) }
+rule Rec.stmt: RWhile -> 'while' ^ cond: expr 'do' body: stmt* 'end' { RWhile(cond, body) }
+rule Rec.ident: str -> '[a-z]\w*'
+rule Rec.expr: RExpr
+rule Rec.expr: RNum -> n: '\d+' { RNum(n.toInt()) }
+rule Rec.expr: RCall -> name: ident '\(' ^ args: arguments? '\)' { RCall(name, args ?: []) }
+    recover while !('\)' | ';' | 'end') then '\)'? { RBadExpr(error.message) }
+rule Rec.expr: RVar -> name: ident { RVar(name) }
+rule Rec.expr: RExpr @infixLeft(10) -> l: expr op: ('\+' | '-') r: expr { RBin(op, l, r) }
+rule Rec.arguments: List<RExpr> -> first: expr rest: (',' expr)* { [first] ++ rest }
+// a recovered error of an alternative that fails later is forgotten
+rule Rec.choice: str -> v: pair 'x' { v } | w: '[^x]*' { "raw " + w }
+rule Rec.pair: str -> k: '[a-z]+' '=' ^ v: '\d+' { k + v }
+    recover while !(';' | '!' | '\?') { "bad pair" }
+// a memoized result brings its errors along
+rule Rec.twice: str -> p: pair '!' { p } | p: pair '\?' { p + "?" }
+// no recovery: the input is not recovered
+rule Rec.strict: str -> 'a' ^ 'b' { "ab" }
+// a lookahead does not recover
+rule Rec.peek: str -> &pair w: '.*' { w }
+// a recovery whose `then` does not match does not apply: the enclosing one does
+rule Rec.block: List<str> -> '\{' ^ xs: item* '\}' { xs }
+    recover while !'\}' then '\}'? { ["bad block"] }
+rule Rec.item: str -> '\[' ^ n: '\d+' '\]' { n }
+    recover while !('\]' | ';') then '\]' { "bad item" }
+
+parser Packet binary
+rule Packet.tagged: int -> 0xAA ^ v: @u1 0xBB { v }
+    recover while !0xBB then 0xBB { -1 }
+
+fun recovered(r: ParseResult<RProg>): str =
+    (if r.value == null then "none" else strs(r.value!!.stmts.map { it.rshow })) + " | " + problems(r.errors)
+fun problems(errors: List<ParseError>): str =
+    strs(errors.map { "${it.span.line}:${it.span.column}+${it.span.length} ${it.message}" })
+fun result(r: ParseResult<str>): str = (r.value ?: "none") + " | " + problems(r.errors)
+
+fun recovery(): List<str> = [
+    recovered(Rec.programWithErrors("let x = 1 + ;\nprint f(x, ) ;\nlet y = 2\nprint y + 1;\nwhile x do let = 3; print x; end")),
+    recovered(Rec.programWithErrors("print 1; print 2;")),
+    recovered(Rec.programWithErrors("print 1; ) print 2;")),
+    recovered(Rec.programWithErrors("while 1 do print 2;")),
+    recovered(Rec.programWithErrors("let")),
+    result(Rec.choiceWithErrors("a=b;")),
+    result(Rec.twiceWithErrors("a=b?")),
+    result(Rec.strictWithErrors("a c")),
+    result(Rec.peekWithErrors("a=b")),
+    strs(Rec.blockWithErrors("{[1] [x; [2]}").value!!) + " | " + problems(Rec.blockWithErrors("{[1] [x; [2]}").errors),
+    "expected " + strs(Rec.programWithErrors("print ;").errors[0].expected),
+    "packet " + Packet.tagged([170, 7, 187]).text() + " " + Packet.taggedWithErrors([170, 1, 2, 187]).value!!.text()
+        + " " + Packet.taggedWithErrors([170, 1, 2, 187]).errors[0].message + " @" + Packet.taggedWithErrors([170, 1, 2, 187]).errors[0].span.offset.text(),
+    "strict " + strs(Rec.program("let a = f(1, 2) + 3; while a do print a; end").stmts.map { it.rshow })
+]
+
 // ---- constants: inlined ------------------------------------------------------------------------
 
 const label = "const"
@@ -639,7 +727,7 @@ fun report(): List<str> = attributes(prog()) ++ [
     failing(),
     standard(),
     properties()
-] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ optionalChildren() ++ parsing() ++ binary()
+] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ optionalChildren() ++ parsing() ++ binary() ++ recovery()
 
 ext fun int.text(): str
 ext fun str.toInt(): int

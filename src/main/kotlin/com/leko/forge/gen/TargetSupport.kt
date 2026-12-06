@@ -226,7 +226,13 @@ internal class TargetSupport(val module: LLIRModule) {
                 else -> {}
             }
         }
-        for (rule in parser.rules.values) for (alt in rule.alternatives) for (option in alt.options) walk(option.body)
+        for (rule in parser.rules.values) {
+            for (alt in rule.alternatives) for (option in alt.options) walk(option.body)
+            for (recovery in rule.recoveries) {
+                walk(recovery.cond)
+                recovery.then?.let { walk(it) }
+            }
+        }
     }
 
     /** How a parsing expression is named in error messages (`!x`). */

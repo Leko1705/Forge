@@ -9,6 +9,17 @@ lexer grammar ForgeLexer;
         int c = _input.LA(i);
         return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     }
+
+    /** Whether `while` follows (after spaces): `recover` is a keyword only then, else a name. */
+    private boolean recoverFollows() {
+        int i = 1;
+        while (_input.LA(i) == ' ' || _input.LA(i) == '\t' || _input.LA(i) == '\r' || _input.LA(i) == '\n') i++;
+        if (i == 1) return false;
+        String w = "while";
+        for (int k = 0; k < w.length(); k++) if (_input.LA(i + k) != w.charAt(k)) return false;
+        int c = _input.LA(i + w.length());
+        return !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'));
+    }
 }
 
 EXT: 'ext';
@@ -52,6 +63,8 @@ IS: 'is';
 MOD: 'mod' {nameFollows()}?;
 USE: 'use' {nameFollows()}?;
 TRAIT: 'trait' {nameFollows()}?;
+// `recover while !(';' | '}') then ';'? { Bad(error.message) }`: keywords only after a parse rule
+RECOVER: 'recover' {recoverFollows()}?;
 
 AT: '@';
 

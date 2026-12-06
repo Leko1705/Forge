@@ -228,7 +228,7 @@ class LLIR private constructor(private val context: Context) {
         for (rule in ctx.parseRuleDef().filter { it.ARROW() == null }) {
             val sym = rule.symbol ?: continue
             val decl = parsers[sym.parser.name] ?: continue
-            decl.rules[sym.name] = GrammarRule(sym.name, sym.returnType, isAbstract = true)
+            decl.rules[sym.name] = GrammarRule(sym.name, sym.returnType, isAbstract = true).also { r -> r.recovery = rule.recovery()?.transform() }
         }
         for (rule in ctx.parseRuleDef().filter { it.ARROW() != null }) {
             val sym = rule.symbol ?: continue
@@ -430,7 +430,13 @@ class LLIR private constructor(private val context: Context) {
             @Suppress("UNCHECKED_CAST")
             val labels = (attr(option, "labels") as? List<VarSymbol>).orEmpty().map { it.name to it.type }
             GrammarOption(option.parseRule().transformGrammar(if (token) ruleName else null), option.producer?.transform(), labels)
-        })
+        }, ctx.recovery()?.transform())
+    }
+
+    private fun ForgeParser.RecoveryContext.transform(): GrammarRecovery {
+        @Suppress("UNCHECKED_CAST")
+        val labels = (attr(this, "labels") as? List<VarSymbol>).orEmpty().map { it.name to it.type }
+        return GrammarRecovery(cond.transformGrammar(null), predicate?.text == "!", then?.transformGrammar(null), producer.transform(), labels)
     }
 
     private fun ForgeParser.ParseRuleContext.transformGrammar(tokenName: String?): GExpr {
@@ -444,7 +450,7 @@ class LLIR private constructor(private val context: Context) {
             if (item.predicate != null) expr = GPredicate(expr, negate = item.predicate.text == "!")
             GItem(item.label?.text, expr)
         }
-        return GSequence(items, attr(this, "value") as? Int)
+        return GSequence(items, attr(this, "value") as? Int, attr(this, "pin") as? Int)
     }
 
     private fun ForgeParser.ParserPostfixContext.transformGrammar(tokenName: String?): GExpr {

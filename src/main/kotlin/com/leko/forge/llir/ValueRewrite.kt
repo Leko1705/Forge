@@ -150,8 +150,9 @@ fun LLIRModule.rewriteValues(f: (Value) -> Value) {
     for (graph in graphs) graph.flows.replaceAll { FlowRule(it.node, it.binders, it.body.map { s -> s.rewrite(f) }) }
     for (parser in parsers) for (rule in parser.rules.values) {
         rule.alternatives.replaceAll { alt ->
-            GrammarAlternative(alt.operator, alt.precedence, alt.options.map { GrammarOption(it.body.rewrite(f), it.producer?.r(), it.labels) })
+            GrammarAlternative(alt.operator, alt.precedence, alt.options.map { GrammarOption(it.body.rewrite(f), it.producer?.r(), it.labels) }, alt.recovery?.rewrite(f))
         }
+        rule.recovery = rule.recovery?.rewrite(f)
     }
 }
 
@@ -163,6 +164,9 @@ fun FlowStmt.rewrite(f: (Value) -> Value): FlowStmt = when (this) {
     is FlowIf -> FlowIf(cond.rewrite(f), then.map { it.rewrite(f) }, alt.map { it.rewrite(f) })
     is FlowFor -> FlowFor(name, iterable.rewrite(f), body.map { it.rewrite(f) })
 }
+
+fun GrammarRecovery.rewrite(f: (Value) -> Value): GrammarRecovery =
+    GrammarRecovery(cond.rewrite(f), negate, then?.rewrite(f), producer.rewrite(f), labels)
 
 fun GExpr.rewrite(f: (Value) -> Value): GExpr = when (this) {
     is GTerminal, is GBits, is GNonterminal -> this

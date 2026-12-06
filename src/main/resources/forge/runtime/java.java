@@ -776,6 +776,28 @@
         @Override public String toString() { return (source != null ? source + ":" : "") + line + ":" + column; }
     }
 
+    /** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
+    public static final class ParseError {
+        public final String message;
+        public final Span span;
+        public final java.util.List<Object> expected;
+        public ParseError(String message, Span span, java.util.List<Object> expected) { this.message = message; this.span = span; this.expected = expected; }
+        @Override public boolean equals(Object o) {
+            if (!(o instanceof ParseError)) return false;
+            ParseError e = (ParseError) o;
+            return message.equals(e.message) && span.equals(e.span) && expected.equals(e.expected);
+        }
+        @Override public int hashCode() { return java.util.Objects.hash(message, span, expected); }
+        @Override public String toString() { return span + ": " + message; }
+    }
+
+    /** What Lang.ruleWithErrors(src) returns: the tree with error nodes (null if the input could not be recovered), the errors. */
+    public static final class ParseResult {
+        public final Object value;
+        public final java.util.List<Object> errors;
+        ParseResult(Object value, java.util.List<Object> errors) { this.value = value; this.errors = errors; }
+    }
+
     /** Where node was parsed from, or null if no parser created it. */
     public static Span spanOf(Object node) { return node instanceof __Node ? ((__Node) node).__span : null; }
 
@@ -798,6 +820,15 @@
     interface __RuleBody { Object run(__ParseScope s); }
     interface __Extend { Object run(__ParseScope s, Object left); }
     interface __Parse { Object run(); }
+    interface __Produce { Object run(__ParseScope s, ParseError error); }
+
+    /** recover while cond then then { produce }: see __ParseScope.recover. */
+    static final class __Recovery {
+        final boolean negate;
+        final __RuleBody cond, then;
+        final __Produce produce;
+        __Recovery(boolean negate, __RuleBody cond, __RuleBody then, __Produce produce) { this.negate = negate; this.cond = cond; this.then = then; this.produce = produce; }
+    }
 
     static class __Rule {
         final String name;
@@ -820,13 +851,17 @@
     static final class __AbstractRule extends __Rule {
         final java.util.ArrayList<__Alternative> alternatives = new java.util.ArrayList<>();
         final java.util.ArrayList<__Alternative> operators = new java.util.ArrayList<>();
-        __AbstractRule(String name) { super(name, null); }
+        final __Recovery recovery;
+        __AbstractRule(String name) { this(name, null); }
+        __AbstractRule(String name, __Recovery recovery) { super(name, null); this.recovery = recovery; }
         void on(__RuleBody b) { alternatives.add(new __Alternative(Integer.MAX_VALUE, null, b, null)); }
         void prefix(int p, __RuleBody b) { alternatives.add(new __Alternative(p, p, b, null)); }
         void infixLeft(int p, __Extend e) { operators.add(new __Alternative(p, p + 1, null, e)); }
         void infixRight(int p, __Extend e) { operators.add(new __Alternative(p, p, null, e)); }
         void postfix(int p, __Extend e) { operators.add(new __Alternative(p, p, null, e)); }
-        @Override Object run(__ParseScope scope, int precedence) { return scope.climb(this, precedence); }
+        @Override Object run(__ParseScope scope, int precedence) {
+            return recovery == null ? scope.climb(this, precedence) : scope.recover(recovery, () -> scope.climb(this, precedence));
+        }
     }
 
     /** A regular expression. Literals must not end inside a word (fun does not match funny). */
@@ -858,6 +893,8 @@
             if (!set) throw new ForgeError("label '" + name + "' was not matched");
             return value;
         }
+        /** The value, or null if the label was not matched (in a recovery). */
+        Object orNull() { return set ? value : null; }
     }
 
     interface __WithLabel { Object apply(__Label label); }
@@ -868,10 +905,18 @@
     }
     static final __Mismatch __MISMATCH = new __Mismatch();
 
+    /** A mismatch after a pin: no alternative is tried, the innermost recover handles it. */
+    static final class __Committed extends RuntimeException {
+        __Committed() { super("committed", null, false, false); }
+    }
+    static final __Committed __COMMITTED = new __Committed();
+
     static final class __Frame {}
 
     static final class __Memo {
         boolean ok; Object value; int end; __Frame head;
+        /** The errors recovered from while parsing value: replayed when the result is reused. */
+        java.util.List<ParseError> errors = java.util.Collections.emptyList();
         __Memo(boolean ok, Object value, int end, __Frame head) { this.ok = ok; this.value = value; this.end = end; this.head = head; }
     }
 
@@ -899,6 +944,13 @@
         final java.util.LinkedHashSet<String> expected = new java.util.LinkedHashSet<>();
         /** The operator whose body is running (rule and operand precedence), or null inside a rule. */
         final java.util.ArrayList<Object[]> operators = new java.util.ArrayList<>();
+        /** Whether recover applies (in Lang.ruleWithErrors(src)); not inside lookaheads. */
+        boolean recovering = false;
+        int lookahead = 0;
+        /** The error of the committed mismatch being thrown. */
+        ParseError pending;
+        /** The errors recovered from, in the order of the input. */
+        final java.util.ArrayList<ParseError> errors = new java.util.ArrayList<>();
 
         __ParseScope(String text, byte[] bytes, java.util.regex.Pattern skip, java.util.Set<String> keywords, String source) {
             this.text = text; this.bytes = bytes; this.skip = skip; this.keywords = keywords; this.source = source;
@@ -984,16 +1036,22 @@
             throw __MISMATCH;
         }
 
+        /** Back to start, forgetting the errors after the first errorCount. */
+        void backtrack(int start, int errorCount) {
+            pos = start;
+            while (errors.size() > errorCount) errors.remove(errors.size() - 1);
+        }
+
         Object optional(__Parse body) {
-            int start = pos;
-            try { return body.run(); } catch (__Mismatch e) { pos = start; return null; }
+            int start = pos, errorCount = errors.size();
+            try { return body.run(); } catch (__Mismatch e) { backtrack(start, errorCount); return null; }
         }
 
         Object many(__Parse body) {
             java.util.ArrayList<Object> result = new java.util.ArrayList<>();
             while (true) {
-                int start = pos;
-                try { result.add(body.run()); } catch (__Mismatch e) { pos = start; return result; }
+                int start = pos, errorCount = errors.size();
+                try { result.add(body.run()); } catch (__Mismatch e) { backtrack(start, errorCount); return result; }
                 if (pos == start) return result;
             }
         }
@@ -1013,31 +1071,74 @@
         }
 
         Object and(__Parse body) {
-            int start = pos;
-            try { body.run(); } finally { pos = start; }
+            if (!lookingAt(body)) throw __MISMATCH;
             return null;
         }
 
         Object not(String description, __Parse body) {
-            int start = pos;
-            boolean matched;
-            try { body.run(); matched = true; } catch (__Mismatch e) { matched = false; } finally { pos = start; }
-            if (matched) fail("not " + description);
+            if (lookingAt(body)) fail("not " + description);
             return null;
         }
 
+        /** Whether body matches here; consumes nothing, recovers nothing. */
+        boolean lookingAt(__Parse body) {
+            int start = pos, errorCount = errors.size();
+            lookahead++;
+            try { body.run(); return true; }
+            catch (__Mismatch | __Committed e) { return false; }
+            finally { lookahead--; backtrack(start, errorCount); }
+        }
+
         Object oneOf(__Parse... alternatives) {
-            int start = pos;
+            int start = pos, errorCount = errors.size();
             for (__Parse a : alternatives) {
-                try { return a.run(); } catch (__Mismatch e) { pos = start; }
+                try { return a.run(); } catch (__Mismatch e) { backtrack(start, errorCount); }
             }
             throw __MISMATCH;
         }
 
-        Object seq(__Parse[] items, __Label[] labels, int valueIndex) {
+        /** An item after a pin: its mismatch is committed, an error. */
+        Object pinned(__Parse body) {
+            try { return body.run(); } catch (__Mismatch e) { pending = currentError(); throw __COMMITTED; }
+        }
+
+        /**
+         * Parses body; on a committed mismatch in it (when recovering), records the error, skips input while the
+         * condition of the recovery holds, parses its then and returns what it produces.
+         */
+        Object recover(__Recovery recovery, __Parse body) {
+            try {
+                return body.run();
+            } catch (__Committed c) {
+                if (!recovering || lookahead > 0 || pending == null) throw c;
+                ParseError error = pending;
+                int at = pos, errorCount = errors.size();
+                errors.add(error);
+                furthest = -1;
+                expected.clear();
+                while (pos < size && lookingAt(() -> recovery.cond.run(this)) != recovery.negate) skipUnit();
+                if (recovery.then != null) {
+                    try { recovery.then.run(this); }
+                    catch (__Mismatch e) { backtrack(at, errorCount); pending = error; throw c; }
+                }
+                pending = null;
+                return recovery.produce.run(this, error);
+            }
+        }
+
+        /** Skips what a recovery skips at once: a word, or another character (a byte of binary input). */
+        void skipUnit() {
+            skipIgnored();
+            if (pos >= size) return;
+            if (bytes != null) { pos = (pos / 8 + 1) * 8; return; }
+            if (wordChar(text.charAt(pos))) { while (pos < text.length() && wordChar(text.charAt(pos))) pos++; }
+            else pos++;
+        }
+
+        Object seq(__Parse[] items, __Label[] labels, int valueIndex, int pin) {
             java.util.ArrayList<Object> values = new java.util.ArrayList<>();
             for (int i = 0; i < items.length; i++) {
-                Object v = items[i].run();
+                Object v = pin >= 0 && i >= pin ? pinned(items[i]) : items[i].run();
                 if (labels[i] != null) labels[i].set(v);
                 values.add(v);
             }
@@ -1058,7 +1159,7 @@
         }
 
         Object climb(__AbstractRule rule, int minPrecedence) {
-            int start = pos;
+            int start = pos, errorCount = errors.size();
             Object left = __MISSING;
             for (__Alternative a : rule.alternatives) {
                 try {
@@ -1066,7 +1167,7 @@
                     record(left, start, pos);
                     break;
                 } catch (__Mismatch e) {
-                    pos = start;
+                    backtrack(start, errorCount);
                 }
             }
             if (left == __MISSING) {
@@ -1077,7 +1178,7 @@
             while (true) {
                 for (__Alternative op : rule.operators) {
                     if (op.precedence < minPrecedence) continue;
-                    int before = pos;
+                    int before = pos, errorsBefore = errors.size();
                     try {
                         final Object current = left;
                         Object extended = inOperator(rule, op.operandPrecedence, () -> op.extend.run(this, current));
@@ -1086,7 +1187,7 @@
                         record(extended, start, pos);
                         continue extend;
                     } catch (__Mismatch e) {
-                        pos = before;
+                        backtrack(before, errorsBefore);
                     }
                 }
                 return left;
@@ -1106,6 +1207,7 @@
                 }
                 if (!m.ok) throw __MISMATCH;
                 pos = m.end;
+                errors.addAll(m.errors);
                 return m.value;
             }
             __Frame frame = new __Frame();
@@ -1113,18 +1215,26 @@
             memo.put(key, memoEntry);
             stack.add(frame);
             operators.add(null);
+            int errorCount = errors.size();
             try {
-                attempt(rule, precedence, start, memoEntry);
+                attempt(rule, precedence, start, memoEntry, errorCount);
                 if (leftRecursive.contains(frame)) {
                     while (memoEntry.ok) {
                         Object value = memoEntry.value;
                         int end = memoEntry.end;
-                        if (!attempt(rule, precedence, start, memoEntry) || memoEntry.end <= end) {
-                            memoEntry.ok = true; memoEntry.value = value; memoEntry.end = end;
+                        java.util.List<ParseError> grown = memoEntry.errors;
+                        if (!attempt(rule, precedence, start, memoEntry, errorCount) || memoEntry.end <= end) {
+                            memoEntry.ok = true; memoEntry.value = value; memoEntry.end = end; memoEntry.errors = grown;
+                            backtrack(start, errorCount);
+                            errors.addAll(grown);
                             break;
                         }
                     }
                 }
+            } catch (__Committed c) {
+                // not memoized: the next attempt here fails the same way, and reports the error again
+                memo.remove(key);
+                throw c;
             } finally {
                 operators.remove(operators.size() - 1);
                 stack.remove(stack.size() - 1);
@@ -1139,14 +1249,16 @@
             return memoEntry.value;
         }
 
-        boolean attempt(__Rule rule, int precedence, int start, __Memo into) {
-            pos = start;
+        boolean attempt(__Rule rule, int precedence, int start, __Memo into, int errorCount) {
+            backtrack(start, errorCount);
             try {
                 into.value = rule.run(this, precedence);
                 into.end = pos;
                 into.ok = true;
+                into.errors = errors.size() == errorCount ? java.util.Collections.emptyList() : new java.util.ArrayList<>(errors.subList(errorCount, errors.size()));
             } catch (__Mismatch e) {
                 into.ok = false;
+                backtrack(start, errorCount);
             }
             return into.ok;
         }
@@ -1206,30 +1318,70 @@
         Object parseAll(__Rule rule) {
             try {
                 Object result = apply(rule);
-                skipIgnored();
-                if (pos == size) return result;
-                if (pos > furthest) { furthest = pos; expected.clear(); }
-                if (pos == furthest) expected.add("end of input");
+                if (atEnd()) return result;
             } catch (__Mismatch e) {
                 // reported below
+            } catch (__Committed e) {
+                throw exception(pending);
             }
-            throw error();
+            throw exception(currentError());
         }
 
-        ParseException error() {
-            int at = Math.max(furthest, 0);
-            java.util.List<String> exp = new java.util.ArrayList<>(expected);
-            String described = String.join(" or ", exp);
-            String prefix = source != null ? source + ":" : "";
-            if (bytes == null) {
-                String found = at < text.length() ? "'" + text.charAt(at) + "'" : "end of input";
-                int line = lineOf(at), column = columnOf(at);
-                return new ParseException(prefix + line + ":" + column + ": expected " + described + ", found " + found, at, line, column, exp, source);
+        /** Parses all input with rule, recovering from errors where the grammar says how. */
+        ParseResult parseAllWithErrors(__Rule rule) {
+            recovering = true;
+            Object value;
+            try {
+                value = apply(rule);
+                if (!atEnd()) errors.add(currentError());
+            } catch (__Mismatch e) {
+                errors.add(currentError());
+                value = null;
+            } catch (__Committed e) {
+                errors.add(pending);
+                value = null;
             }
-            int b = at / 8, bit = at % 8;
-            String where = bit == 0 ? "byte " + b : "byte " + b + ", bit " + bit;
+            return new ParseResult(value, new java.util.ArrayList<>(errors));
+        }
+
+        /** Whether all input was read (after ignored text); otherwise, the end of input is expected here. */
+        boolean atEnd() {
+            skipIgnored();
+            if (pos == size) return true;
+            if (pos > furthest) { furthest = pos; expected.clear(); }
+            if (pos == furthest) expected.add("end of input");
+            return false;
+        }
+
+        /** The error at the furthest position reached: what was expected there and what was found. */
+        ParseError currentError() {
+            int at = Math.max(furthest, 0);
+            java.util.List<Object> exp = new java.util.ArrayList<>(expected);
+            String described = String.join(" or ", expected);
+            if (bytes == null) {
+                // what was found: a word, or a character
+                int length = at < text.length() ? 1 : 0;
+                if (length == 1 && wordChar(text.charAt(at))) while (at + length < text.length() && wordChar(text.charAt(at + length))) length++;
+                String found = length > 0 ? "'" + text.substring(at, at + length) + "'" : "end of input";
+                Span span = new Span(source, lineOf(at), columnOf(at), at, length, text.substring(at, at + length));
+                return new ParseError("expected " + described + ", found " + found, span, exp);
+            }
+            int b = at / 8;
             String found = b < bytes.length ? String.format("0x%02X", bytes[b] & 0xFF) : "end of input";
-            return new ParseException(prefix + where + ": expected " + described + ", found " + found, at, 0, 0, exp, source);
+            return new ParseError("expected " + described + ", found " + found, new Span(source, 0, 0, at, 0, ""), exp);
+        }
+
+        ParseException exception(ParseError error) {
+            String prefix = source != null ? source + ":" : "";
+            java.util.List<String> exp = new java.util.ArrayList<>();
+            for (Object e : error.expected) exp.add((String) e);
+            Span span = error.span;
+            if (bytes == null) {
+                return new ParseException(prefix + span.line + ":" + span.column + ": " + error.message, span.offset, span.line, span.column, exp, source);
+            }
+            int at = span.offset, bit = at % 8;
+            String where = bit == 0 ? "byte " + at / 8 : "byte " + at / 8 + ", bit " + bit;
+            return new ParseException(prefix + where + ": " + error.message, at, 0, 0, exp, source);
         }
 
         static boolean wordChar(char c) { return Character.isLetterOrDigit(c) || c == '_'; }
@@ -1240,9 +1392,21 @@
     }
 
     static Object __parseBinary(__Rule rule, byte[] bytes, java.util.regex.Pattern skip, java.util.Set<String> keywords, String source) {
+        return __binaryScope(bytes, skip, keywords, source).parseAll(rule);
+    }
+
+    static __ParseScope __binaryScope(byte[] bytes, java.util.regex.Pattern skip, java.util.Set<String> keywords, String source) {
         char[] chars = new char[bytes.length];
         for (int i = 0; i < bytes.length; i++) chars[i] = (char) (bytes[i] & 0xFF);
-        return new __ParseScope(new String(chars), bytes, skip, keywords, source).parseAll(rule);
+        return new __ParseScope(new String(chars), bytes, skip, keywords, source);
+    }
+
+    static ParseResult __parseTextWithErrors(__Rule rule, String text, java.util.regex.Pattern skip, java.util.Set<String> keywords, String source) {
+        return new __ParseScope(text, null, skip, keywords, source).parseAllWithErrors(rule);
+    }
+
+    static ParseResult __parseBinaryWithErrors(__Rule rule, byte[] bytes, java.util.regex.Pattern skip, java.util.Set<String> keywords, String source) {
+        return __binaryScope(bytes, skip, keywords, source).parseAllWithErrors(rule);
     }
 
     static byte[] __bytes(java.util.List<Object> list) {

@@ -6,6 +6,9 @@ import com.leko.forge.llir.Function
 import com.leko.forge.model.EDGE
 import com.leko.forge.model.GRAPH
 import com.leko.forge.model.SPAN
+import com.leko.forge.model.PARSE_ERROR
+import com.leko.forge.model.PARSE_RESULT
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.model.VERTEX
 import com.leko.forge.types.*
 
@@ -256,6 +259,8 @@ private class OcamlGeneration(private val module: LLIRModule) {
         for (rule in parser.rules.values) {
             val entry = if (parser.binary) "Rt.parse_binary" else "Rt.parse_text"
             line("and parse_${parser.name}_${rule.name} input = $entry rule_${parser.name}_${rule.name} skip_${parser.name} keywords_${parser.name} input")
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            line("and parse_${parser.name}_${rule.name}$WITH_ERRORS input = ${entry}_with_errors rule_${parser.name}_${rule.name} skip_${parser.name} keywords_${parser.name} input")
         }
     }
 
@@ -275,6 +280,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
                 line("let () = $r.body <- (fun _s -> ${alternative(rule.alternatives.single(), null)})")
                 continue
             }
+            rule.recovery?.let { line("let () = $r.Rt.recovery <- Some ${recovery(it, emptyMap())}") }
             for (alt in rule.alternatives) {
                 when (alt.operator) {
                     null -> line("let () = Rt.on $r (fun _s -> ${alternative(alt, null)})")
@@ -294,11 +300,24 @@ private class OcamlGeneration(private val module: LLIRModule) {
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "(Rt.one_of _s [ ${options.joinToString("; ") { "(fun () -> $it)" }} ])"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "(Rt.one_of _s [ ${options.joinToString("; ") { "(fun () -> $it)" }} ])"
+        return alt.recovery?.let { "(Rt.recover _s ${recovery(it, emptyMap())} (fun () -> $choice))" } ?: choice
     }
 
-    private fun option(option: GrammarOption): String = names.scoped {
+    /** `{ Rt.rnegate; rcond; rthen; rproduce }`; [cells] are the option's labels. */
+    private fun recovery(recovery: GrammarRecovery, cells: Map<String, String>): String {
+        val then = recovery.then?.let { "Some (fun _s -> ${grammar(it, emptyMap())})" } ?: "None"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "(Rt.label_or_null $it)") }
+            "(fun _s $error -> ${expr(recovery.producer)})"
+        }
+        return "{ Rt.rnegate = ${recovery.negate}; rcond = (fun _s -> ${grammar(recovery.cond, emptyMap())}); rthen = $then; rproduce = $produce }"
+    }
+
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "(Rt.label_get $cell)")
@@ -307,6 +326,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
         val labels = cells.toMap()
         val body = grammar(option.body, labels)
         var result = if (option.producer == null) body else "(let _ = $body in ${expr(option.producer!!)})"
+        if (recovery != null) result = "(Rt.recover _s ${recovery(recovery, labels)} (fun () -> $result))"
         for ((name, cell) in cells.reversed()) result = "(let $cell = Rt.new_label ${string(name)} in $result)"
         result
     }
@@ -336,7 +356,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
             val items = e.items.joinToString("; ") { item ->
                 "((fun () -> ${grammar(item.expr, labels)}), ${item.label?.let { "Some ${labels.getValue(it)}" } ?: "None"})"
             }
-            "(Rt.seq _s [ $items ] (${e.valueIndex ?: -2}))"
+            if (e.pin == null) "(Rt.seq _s [ $items ] (${e.valueIndex ?: -2}))" else "(Rt.seq_pinned _s [ $items ] (${e.valueIndex ?: -2}) ${e.pin})"
         }
     }
 
@@ -378,6 +398,8 @@ private class OcamlGeneration(private val module: LLIRModule) {
             type.name == EDGE -> "(match $v with Edge _ -> true | _ -> false)"
             type.name == GRAPH -> "(match $v with Graph _ -> true | _ -> false)"
             type.name == SPAN -> "Rt.rec_is $v Rt.span_rid"
+            type.name == PARSE_ERROR -> "Rt.rec_is $v Rt.parse_error_rid"
+            type.name == PARSE_RESULT -> "Rt.rec_is $v Rt.parse_result_rid"
             type.name in s.nodeNames -> isNode(s.nodeOf(type)!!, v)
             type.name in s.enumNames -> {
                 val items = module.enums.first { it.name == type.name }.items.map { rid(type.name + "." + it.itemName) }
@@ -428,6 +450,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
         is CreateRecord -> when (v.target.name) {
             EDGE -> "(Rt.new_edge ${v.args.joinToString(" ") { "(${expr(it)})" }})"
             SPAN -> "(Rt.new_span ${v.args.joinToString(" ") { "(${expr(it)})" }})"
+            PARSE_ERROR -> "(Rt.new_parse_error ${v.args.joinToString(" ") { "(${expr(it)})" }})"
             else -> "(Rt.new_rec ${rid(v.target.name)} ${string(v.target.name)} [| ${v.target.fields.keys.joinToString("; ") { string(it) }} |] false ${listOfValues(v.args)})"
         }
         is CreateEnum -> if (v.target.fields.isEmpty()) itemConst(v.target)

@@ -54,6 +54,8 @@ pub mod rt {
     pub const EXIT_KIND: i32 = -1;
     pub const SYNTHETIC_KIND: i32 = -2;
     pub const SPAN_RID: i32 = -1;
+    pub const PARSE_ERROR_RID: i32 = -2;
+    pub const PARSE_RESULT_RID: i32 = -3;
 
     thread_local! {
         static COUNTER: Cell<u64> = Cell::new(0);
@@ -177,6 +179,7 @@ pub mod rt {
             V::List(l) | V::Set(l) => format!("[{}]", join(l)),
             V::Map(m) => format!("{{{}}}", m.iter().map(|(k, x)| format!("{}={}", show(k), show(x))).collect::<Vec<_>>().join(", ")),
             V::Rec(r) if r.rid == SPAN_RID => format!("{}{}:{}", if is_null(&r.fields[0]) { String::new() } else { format!("{}:", show(&r.fields[0])) }, show(&r.fields[1]), show(&r.fields[2])),
+            V::Rec(r) if r.rid == PARSE_ERROR_RID => format!("{}: {}", show(&r.fields[1]), show(&r.fields[0])),
             V::Rec(r) if r.item && r.fields.is_empty() => r.name.to_string(),
             V::Rec(r) => format!("{}({})", r.name, r.fields.iter().enumerate().map(|(i, x)| format!("{}={}", r.names[i], show(x))).collect::<Vec<_>>().join(", ")),
             V::Node(n) if n.kind == EXIT_KIND => format!("exit({})", show(&n.fields[0])),
@@ -852,6 +855,18 @@ pub mod rt {
     }
     pub fn span_of(v: &V) -> V { match v { V::Node(n) => n.span.borrow().clone(), _ => V::Null } }
 
+    /** A syntax error a parser recovered from (recover): message is "expected ..., found ...", without the position. */
+    pub static PARSE_ERROR_FIELDS: [&str; 3] = ["message", "span", "expected"];
+    pub fn new_parse_error(message: V, span: V, expected: V) -> V {
+        new_rec(PARSE_ERROR_RID, "ParseError", &PARSE_ERROR_FIELDS, false, vec![message, span, expected])
+    }
+
+    /** What Lang.ruleWithErrors(src) returns: the tree with error nodes (null if the input could not be recovered), the errors. */
+    pub static PARSE_RESULT_FIELDS: [&str; 2] = ["value", "errors"];
+    pub fn new_parse_result(value: V, errors: V) -> V {
+        new_rec(PARSE_RESULT_RID, "ParseResult", &PARSE_RESULT_FIELDS, false, vec![value, errors])
+    }
+
     // ---- regular expressions --------------------------------------------------------------
 
     /** A program of the backtracking matcher (see RegexProgram in Forge): triples op a b. */
@@ -917,7 +932,9 @@ pub mod rt {
         pub expected: Vec<String>,
     }
 
-    pub struct Mismatch;
+    /** Why parsing failed: a mismatch, or a mismatch after a pin, which no alternative undoes (see recover). */
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Mismatch { Fail, Committed }
     pub type R = Result<V, Mismatch>;
     pub type P<'a> = dyn Fn(&mut PScope) -> R + 'a;
     type Body = Rc<dyn Fn(&mut PScope) -> R>;
@@ -927,15 +944,24 @@ pub mod rt {
     impl Label {
         pub fn new(name: &'static str) -> Label { Label { name, value: RefCell::new(None) } }
         pub fn get(&self) -> V { self.value.borrow().clone().unwrap_or_else(|| fail(format!("label '{}' was not matched", self.name))) }
+        /** The value, or null if the label was not matched (in a recovery). */
+        pub fn or_null(&self) -> V { self.value.borrow().clone().unwrap_or(V::Null) }
     }
 
     pub struct Terminal { pub re: Regex, pub literal: Option<&'static str>, pub display: &'static str }
     pub struct Bits { pub bits: &'static [bool], pub display: &'static str }
 
     pub struct Alt { precedence: i32, operand: Option<i32>, parse: Option<Body>, extend: Option<Extend> }
-    pub struct Rule { pub name: &'static str, pub is_abstract: bool, pub body: Option<Body>, alternatives: Vec<Alt>, operators: Vec<Alt> }
+    /** recover while cond then then { produce }: see PScope::recover. */
+    pub struct Recovery { pub negate: bool, pub cond: Body, pub then: Option<Body>, pub produce: Rc<dyn Fn(&mut PScope, &V) -> R> }
+
+    pub struct Rule {
+        pub name: &'static str, pub is_abstract: bool, pub body: Option<Body>, alternatives: Vec<Alt>, operators: Vec<Alt>,
+        /** Of an abstract rule: what it becomes when one of its alternatives fails after a pin. */
+        pub recovery: Option<Recovery>,
+    }
     impl Rule {
-        pub fn new(name: &'static str, body: Option<Body>) -> Rule { Rule { name, is_abstract: body.is_none(), body, alternatives: Vec::new(), operators: Vec::new() } }
+        pub fn new(name: &'static str, body: Option<Body>) -> Rule { Rule { name, is_abstract: body.is_none(), body, alternatives: Vec::new(), operators: Vec::new(), recovery: None } }
         pub fn on(&mut self, p: Body) { self.alternatives.push(Alt { precedence: i32::MAX, operand: None, parse: Some(p), extend: None }); }
         pub fn prefix(&mut self, prec: i32, p: Body) { self.alternatives.push(Alt { precedence: prec, operand: Some(prec), parse: Some(p), extend: None }); }
         pub fn infix_left(&mut self, prec: i32, e: Extend) { self.operators.push(Alt { precedence: prec, operand: Some(prec + 1), parse: None, extend: Some(e) }); }
@@ -946,7 +972,11 @@ pub mod rt {
     pub struct Grammar { pub skip: Option<Regex>, pub keywords: &'static [&'static str], pub terminals: Vec<Terminal>, pub bits: Vec<Bits>, pub rules: Vec<Rule> }
 
     #[derive(Clone)]
-    struct Memo { ok: bool, value: V, end: usize, head: Option<u64> }
+    struct Memo {
+        ok: bool, value: V, end: usize, head: Option<u64>,
+        /** The errors recovered from while parsing value: replayed when the result is reused. */
+        errors: Vec<V>,
+    }
 
     fn word_char(c: u8) -> bool { word_byte(c) || c >= 128 }
 
@@ -965,13 +995,21 @@ pub mod rt {
         expected: Vec<String>,
         operators: Vec<Option<(usize, i32)>>,
         frames: u64,
+        /** Whether recover applies: in Lang.ruleWithErrors(src). */
+        recovering: bool,
+        /** Inside lookaheads nothing is recovered. */
+        lookahead: usize,
+        /** The error of the committed mismatch being returned. */
+        pending: V,
+        /** The errors recovered from, in the order of the input. */
+        errors: Vec<V>,
     }
 
     impl PScope {
         fn mismatch(&mut self, what: &str) -> Mismatch {
             if self.pos as i64 > self.furthest { self.furthest = self.pos as i64; self.expected.clear(); }
             if self.pos as i64 == self.furthest && !self.expected.iter().any(|e| e == what) { self.expected.push(what.to_string()); }
-            Mismatch
+            Mismatch::Fail
         }
         fn skip_from(&self, from: usize) -> usize {
             let Some(skip) = &self.g.skip else { return from };
@@ -1046,17 +1084,27 @@ pub mod rt {
             Ok(list(r))
         }
 
+        /** Back to start, forgetting the errors after the first error_count. */
+        fn backtrack(&mut self, start: usize, error_count: usize) {
+            self.pos = start;
+            self.errors.truncate(error_count);
+        }
         pub fn optional(&mut self, body: &P<'_>) -> R {
-            let start = self.pos;
-            match body(self) { Ok(v) => Ok(v), Err(_) => { self.pos = start; Ok(V::Null) } }
+            let (start, error_count) = (self.pos, self.errors.len());
+            match body(self) {
+                Ok(v) => Ok(v),
+                Err(Mismatch::Fail) => { self.backtrack(start, error_count); Ok(V::Null) }
+                Err(e) => Err(e),
+            }
         }
         pub fn many(&mut self, body: &P<'_>) -> R {
             let mut r = Vec::new();
             loop {
-                let start = self.pos;
+                let (start, error_count) = (self.pos, self.errors.len());
                 match body(self) {
                     Ok(v) => { r.push(v); if self.pos == start { return Ok(list(r)); } }
-                    Err(_) => { self.pos = start; return Ok(list(r)); }
+                    Err(Mismatch::Fail) => { self.backtrack(start, error_count); return Ok(list(r)); }
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -1072,28 +1120,83 @@ pub mod rt {
             Ok(list(r))
         }
         pub fn and_(&mut self, body: &P<'_>) -> R {
-            let start = self.pos;
-            let r = body(self);
-            self.pos = start;
-            r.map(|_| V::Null)
+            if self.looking_at(body) { Ok(V::Null) } else { Err(Mismatch::Fail) }
         }
         pub fn not_(&mut self, description: &str, body: &P<'_>) -> R {
-            let start = self.pos;
+            if self.looking_at(body) { Err(self.mismatch(&format!("not {}", description))) } else { Ok(V::Null) }
+        }
+        /** Whether body matches here; consumes nothing, recovers nothing. */
+        fn looking_at(&mut self, body: &P<'_>) -> bool {
+            let (start, error_count) = (self.pos, self.errors.len());
+            self.lookahead += 1;
             let matched = body(self).is_ok();
-            self.pos = start;
-            if matched { Err(self.mismatch(&format!("not {}", description))) } else { Ok(V::Null) }
+            self.lookahead -= 1;
+            self.backtrack(start, error_count);
+            matched
         }
         pub fn one_of(&mut self, alternatives: &[&P<'_>]) -> R {
-            let start = self.pos;
+            let (start, error_count) = (self.pos, self.errors.len());
             for a in alternatives {
-                match a(self) { Ok(v) => return Ok(v), Err(_) => self.pos = start }
+                match a(self) {
+                    Ok(v) => return Ok(v),
+                    Err(Mismatch::Fail) => self.backtrack(start, error_count),
+                    Err(e) => return Err(e),
+                }
             }
-            Err(Mismatch)
+            Err(Mismatch::Fail)
         }
-        pub fn seq(&mut self, parts: &[(&P<'_>, Option<&Label>)], value_index: i32) -> R {
+        /** An item after a pin: its mismatch is committed, an error. */
+        fn pinned(&mut self, body: &P<'_>) -> R {
+            match body(self) {
+                Err(Mismatch::Fail) => { self.pending = self.current_error(); Err(Mismatch::Committed) }
+                r => r,
+            }
+        }
+        /**
+         * Parses body; on a committed mismatch in it (when recovering), records the error, skips input while cond
+         * holds (does not hold, with negate), parses then and returns what produce makes of the error.
+         */
+        pub fn recover(&mut self, negate: bool, cond: &P<'_>, then: Option<&P<'_>>, produce: &dyn Fn(&mut PScope, &V) -> R, body: &P<'_>) -> R {
+            match body(self) {
+                Err(Mismatch::Committed) if self.recovering && self.lookahead == 0 && !is_null(&self.pending) => {
+                    let error = self.pending.clone();
+                    let (at, error_count) = (self.pos, self.errors.len());
+                    self.errors.push(error.clone());
+                    self.furthest = -1;
+                    self.expected.clear();
+                    while self.pos < self.size && self.looking_at(cond) != negate { self.skip_unit(); }
+                    if let Some(then) = then {
+                        if let Err(e) = then(self) {
+                            if e == Mismatch::Fail {
+                                self.backtrack(at, error_count);
+                                self.pending = error;
+                            }
+                            return Err(Mismatch::Committed);
+                        }
+                    }
+                    self.pending = V::Null;
+                    produce(self, &error)
+                }
+                r => r,
+            }
+        }
+        /** Skips what a recovery skips at once: a word, or another character (a byte of binary input). */
+        fn skip_unit(&mut self) {
+            self.pos = self.skip_from(self.pos);
+            if self.pos >= self.size { return; }
+            if self.binary { self.pos = (self.pos / 8 + 1) * 8; return; }
+            if word_char(self.text[self.pos]) {
+                while self.pos < self.text.len() && word_char(self.text[self.pos]) { self.pos += 1; }
+            } else {
+                self.pos += 1;
+            }
+        }
+        pub fn seq(&mut self, parts: &[(&P<'_>, Option<&Label>)], value_index: i32) -> R { self.seq_pinned(parts, value_index, -1) }
+        /** A sequence whose items from pin on are pinned. */
+        pub fn seq_pinned(&mut self, parts: &[(&P<'_>, Option<&Label>)], value_index: i32, pin: i32) -> R {
             let mut values = Vec::new();
-            for (parse, label) in parts {
-                let x = parse(self)?;
+            for (k, (parse, label)) in parts.iter().enumerate() {
+                let x = if pin >= 0 && k as i32 >= pin { self.pinned(*parse)? } else { parse(self)? };
                 if let Some(l) = label { *l.value.borrow_mut() = Some(x.clone()); }
                 values.push(x);
             }
@@ -1141,24 +1244,25 @@ pub mod rt {
         fn climb(&mut self, rule: usize, min_precedence: i32) -> R {
             let g = self.g.clone();
             let r = &g.rules[rule];
-            let start = self.pos;
+            let (start, error_count) = (self.pos, self.errors.len());
             let mut left = None;
             for a in &r.alternatives {
                 let parse = a.parse.clone().unwrap();
                 match self.in_operator(rule, a.operand, |s| parse(s)) {
                     Ok(v) => { self.record(&v, start, self.pos); left = Some(v); break; }
-                    Err(_) => self.pos = start,
+                    Err(Mismatch::Fail) => self.backtrack(start, error_count),
+                    Err(e) => return Err(e),
                 }
             }
             let Some(mut left) = left else {
                 if r.alternatives.is_empty() { fail(format!("abstract rule '{}' has no alternatives", r.name)) }
-                return Err(Mismatch);
+                return Err(Mismatch::Fail);
             };
             loop {
                 let mut extended_any = false;
                 for op in &r.operators {
                     if op.precedence < min_precedence { continue; }
-                    let before = self.pos;
+                    let (before, errors_before) = (self.pos, self.errors.len());
                     let extend = op.extend.clone().unwrap();
                     let current = left.clone();
                     match self.in_operator(rule, op.operand, |s| extend(s, &current)) {
@@ -1169,7 +1273,8 @@ pub mod rt {
                             extended_any = true;
                             break;
                         }
-                        Err(_) => self.pos = before,
+                        Err(Mismatch::Fail) => self.backtrack(before, errors_before),
+                        Err(e) => return Err(e),
                     }
                 }
                 if !extended_any { return Ok(left); }
@@ -1178,16 +1283,32 @@ pub mod rt {
 
         fn run(&mut self, rule: usize, precedence: i32) -> R {
             let g = self.g.clone();
-            match &g.rules[rule].body { Some(body) => body(self), None => self.climb(rule, precedence) }
+            let r = &g.rules[rule];
+            match (&r.body, &r.recovery) {
+                (Some(body), _) => body(self),
+                (None, None) => self.climb(rule, precedence),
+                (None, Some(rec)) => {
+                    let then = rec.then.clone();
+                    let then: Option<&P<'_>> = then.as_ref().map(|t| t.as_ref() as &P<'_>);
+                    self.recover(rec.negate, rec.cond.as_ref(), then, rec.produce.as_ref(), &|s: &mut PScope| s.climb(rule, precedence))
+                }
+            }
         }
 
-        fn attempt(&mut self, rule: usize, precedence: i32, start: usize, key: (usize, usize, i32)) -> bool {
-            self.pos = start;
+        fn attempt(&mut self, rule: usize, precedence: i32, start: usize, key: (usize, usize, i32), error_count: usize) -> Result<bool, Mismatch> {
+            self.backtrack(start, error_count);
             let r = self.run(rule, precedence);
             let end = self.pos;
+            let errors: Vec<V> = self.errors[error_count..].to_vec();
             let m = self.memo.get_mut(&key).unwrap();
-            match r { Ok(v) => { m.value = v; m.end = end; m.ok = true; } Err(_) => m.ok = false }
-            m.ok
+            match r {
+                Ok(v) => { m.value = v; m.end = end; m.ok = true; m.errors = errors; }
+                Err(Mismatch::Fail) => m.ok = false,
+                Err(e) => return Err(e),
+            }
+            let ok = m.ok;
+            if !ok { self.backtrack(start, error_count); }
+            Ok(ok)
         }
 
         pub fn apply(&mut self, rule: usize) -> R { self.apply_prec(rule, i32::MIN) }
@@ -1201,60 +1322,114 @@ pub mod rt {
                     self.left_recursive.insert(h);
                     for f in self.stack.iter().rev().take_while(|f| **f != h) { self.involved.insert(*f); }
                 }
-                if !m.ok { return Err(Mismatch); }
+                if !m.ok { return Err(Mismatch::Fail); }
                 self.pos = m.end;
+                self.errors.extend(m.errors.iter().cloned());
                 return Ok(m.value);
             }
             self.frames += 1;
             let frame = self.frames;
-            self.memo.insert(key, Memo { ok: false, value: V::Null, end: start, head: Some(frame) });
+            self.memo.insert(key, Memo { ok: false, value: V::Null, end: start, head: Some(frame), errors: Vec::new() });
             self.stack.push(frame);
             self.operators.push(None);
-            self.attempt(rule, precedence, start, key);
-            if self.left_recursive.contains(&frame) {
+            let error_count = self.errors.len();
+            let mut committed = self.attempt(rule, precedence, start, key, error_count).err();
+            if committed.is_none() && self.left_recursive.contains(&frame) {
                 loop {
                     let m = self.memo[&key].clone();
                     if !m.ok { break; }
-                    if !self.attempt(rule, precedence, start, key) || self.memo[&key].end <= m.end {
-                        self.memo.insert(key, Memo { ok: true, value: m.value, end: m.end, head: Some(frame) });
-                        break;
+                    match self.attempt(rule, precedence, start, key, error_count) {
+                        Err(e) => { committed = Some(e); break; }
+                        Ok(grew) => if !grew || self.memo[&key].end <= m.end {
+                            self.backtrack(start, error_count);
+                            self.errors.extend(m.errors.iter().cloned());
+                            self.memo.insert(key, Memo { ok: true, value: m.value, end: m.end, head: Some(frame), errors: m.errors });
+                            break;
+                        },
                     }
                 }
             }
             self.operators.pop();
             self.stack.pop();
+            if let Some(e) = committed {
+                // not memoized: the next attempt here fails the same way, and reports the error again
+                self.memo.remove(&key);
+                self.left_recursive.remove(&frame);
+                self.involved.remove(&frame);
+                return Err(e);
+            }
             let result = self.memo[&key].clone();
             if self.involved.contains(&frame) { self.memo.remove(&key); } else { self.memo.get_mut(&key).unwrap().head = None; }
             self.left_recursive.remove(&frame);
             self.involved.remove(&frame);
-            if !result.ok { self.pos = start; return Err(Mismatch); }
+            if !result.ok { self.pos = start; return Err(Mismatch::Fail); }
             self.pos = result.end;
             self.record(&result.value, start, result.end);
             Ok(result.value)
         }
 
-        fn error(&self) -> ParseError {
+        /** The error at the furthest position reached (a ParseError record): what was expected there and what was found. */
+        fn current_error(&self) -> V {
             let at = self.furthest.max(0) as usize;
             let described = self.expected.join(" or ");
+            let expected = list(self.expected.iter().map(|e| s(e)).collect());
+            let n = self.text.len();
             if !self.binary {
-                let found = if at < self.text.len() { format!("'{}'", self.text[at] as char) } else { "end of input".to_string() };
-                let (line, column) = (self.line_of(at), self.column_of(at));
-                return ParseError { message: format!("{}:{}: expected {}, found {}", line, column, described, found), offset: at, line, column, expected: self.expected.clone() };
+                // what was found: a word, or a character
+                let mut length = if at < n { 1 } else { 0 };
+                if length == 1 && word_char(self.text[at]) { while at + length < n && word_char(self.text[at + length]) { length += 1; } }
+                let text = String::from_utf8_lossy(&self.text[at.min(n)..(at + length).min(n)]).to_string();
+                let found = if length > 0 { format!("'{}'", text) } else { "end of input".to_string() };
+                let span = new_span(V::Null, V::Int(self.line_of(at) as i32), V::Int(self.column_of(at) as i32), V::Int(at as i32), V::Int(length as i32), s(&text));
+                return new_parse_error(s(&format!("expected {}, found {}", described, found)), span, expected);
+            }
+            let b = at / 8;
+            let found = if b < n { format!("0x{:02X}", self.text[b]) } else { "end of input".to_string() };
+            new_parse_error(s(&format!("expected {}, found {}", described, found)), new_span(V::Null, V::Int(0), V::Int(0), V::Int(at as i32), V::Int(0), s("")), expected)
+        }
+
+        /** The ParseError (the panic of a failed parse) of an error record. */
+        fn exception(&self, error: &V) -> ParseError {
+            let message = str_of(&field(error, 0)).to_string();
+            let span = field(error, 1);
+            let expected: Vec<String> = items(&field(error, 2)).iter().map(|e| str_of(e).to_string()).collect();
+            let at = int_of(&field(&span, 3)) as usize;
+            if !self.binary {
+                let (line, column) = (int_of(&field(&span, 1)) as usize, int_of(&field(&span, 2)) as usize);
+                return ParseError { message: format!("{}:{}: {}", line, column, message), offset: at, line, column, expected };
             }
             let (b, bit) = (at / 8, at % 8);
             let place = if bit == 0 { format!("byte {}", b) } else { format!("byte {}, bit {}", b, bit) };
-            let found = if b < self.text.len() { format!("0x{:02X}", self.text[b]) } else { "end of input".to_string() };
-            ParseError { message: format!("{}: expected {}, found {}", place, described, found), offset: at, line: 0, column: 0, expected: self.expected.clone() }
+            ParseError { message: format!("{}: {}", place, message), offset: at, line: 0, column: 0, expected }
+        }
+
+        /** Whether all input was read (after ignored text); otherwise, the end of input is expected here. */
+        fn at_end(&mut self) -> bool {
+            self.pos = self.skip_from(self.pos);
+            if self.pos == self.size { return true; }
+            if self.pos as i64 > self.furthest { self.furthest = self.pos as i64; self.expected.clear(); }
+            if self.pos as i64 == self.furthest && !self.expected.iter().any(|e| e == "end of input") { self.expected.push("end of input".into()); }
+            false
         }
 
         fn parse_all(&mut self, rule: usize) -> Result<V, ParseError> {
-            if let Ok(result) = self.apply(rule) {
-                self.pos = self.skip_from(self.pos);
-                if self.pos == self.size { return Ok(result); }
-                if self.pos as i64 > self.furthest { self.furthest = self.pos as i64; self.expected.clear(); }
-                if self.pos as i64 == self.furthest && !self.expected.iter().any(|e| e == "end of input") { self.expected.push("end of input".into()); }
+            match self.apply(rule) {
+                Ok(result) => if self.at_end() { return Ok(result); },
+                Err(Mismatch::Committed) => return Err(self.exception(&self.pending.clone())),
+                Err(Mismatch::Fail) => {}
             }
-            Err(self.error())
+            Err(self.exception(&self.current_error()))
+        }
+
+        /** Parses all input with the rule, recovering from errors where the grammar says how. */
+        fn parse_all_with_errors(&mut self, rule: usize) -> V {
+            self.recovering = true;
+            let value = match self.apply(rule) {
+                Ok(v) => { if !self.at_end() { let e = self.current_error(); self.errors.push(e); } v }
+                Err(Mismatch::Committed) => { let e = self.pending.clone(); self.errors.push(e); V::Null }
+                Err(Mismatch::Fail) => { let e = self.current_error(); self.errors.push(e); V::Null }
+            };
+            new_parse_result(value, list(self.errors.clone()))
         }
     }
 
@@ -1262,16 +1437,25 @@ pub mod rt {
         let unit = if binary { 8 } else { 1 };
         let size = text.len() * unit;
         PScope { g, text, binary, unit, size, pos: 0, memo: HashMap::new(), stack: Vec::new(), left_recursive: HashSet::new(),
-                 involved: HashSet::new(), furthest: -1, expected: Vec::new(), operators: Vec::new(), frames: 0 }
+                 involved: HashSet::new(), furthest: -1, expected: Vec::new(), operators: Vec::new(), frames: 0,
+                 recovering: false, lookahead: 0, pending: V::Null, errors: Vec::new() }
     }
+
+    fn binary_input(input: &V) -> Vec<u8> { items(input).iter().map(|b| (int_of(b) & 0xFF) as u8).collect() }
 
     /** Parses all of the input; a failed parse panics with a [ParseError], see [catch_parse]. */
     pub fn parse_text(g: Rc<Grammar>, rule: usize, input: &V) -> V {
         match new_scope(g, str_of(input).as_bytes().to_vec(), false).parse_all(rule) { Ok(v) => v, Err(e) => std::panic::panic_any(e) }
     }
     pub fn parse_binary(g: Rc<Grammar>, rule: usize, input: &V) -> V {
-        let bytes = items(input).iter().map(|b| (int_of(b) & 0xFF) as u8).collect();
-        match new_scope(g, bytes, true).parse_all(rule) { Ok(v) => v, Err(e) => std::panic::panic_any(e) }
+        match new_scope(g, binary_input(input), true).parse_all(rule) { Ok(v) => v, Err(e) => std::panic::panic_any(e) }
+    }
+    /** Lang.ruleWithErrors(src): a ParseResult record with the tree and the errors recovered from. */
+    pub fn parse_text_with_errors(g: Rc<Grammar>, rule: usize, input: &V) -> V {
+        new_scope(g, str_of(input).as_bytes().to_vec(), false).parse_all_with_errors(rule)
+    }
+    pub fn parse_binary_with_errors(g: Rc<Grammar>, rule: usize, input: &V) -> V {
+        new_scope(g, binary_input(input), true).parse_all_with_errors(rule)
     }
 
     /** Runs f; a failed parse in it becomes an Err (other errors still panic). */

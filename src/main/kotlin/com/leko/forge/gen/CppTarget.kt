@@ -6,6 +6,9 @@ import com.leko.forge.llir.Function
 import com.leko.forge.model.EDGE
 import com.leko.forge.model.GRAPH
 import com.leko.forge.model.SPAN
+import com.leko.forge.model.PARSE_ERROR
+import com.leko.forge.model.PARSE_RESULT
+import com.leko.forge.model.WITH_ERRORS
 import com.leko.forge.types.*
 import com.leko.forge.utils.Options
 
@@ -80,7 +83,10 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
         for (parser in module.parsers) {
             line("struct ${parser.name}_grammar;")
             line("inline ${parser.name}_grammar& ${parser.name}_g();")
-            for (rule in parser.rules.values) line("inline V parse_${parser.name}_${rule.name}(V input);")
+            for (rule in parser.rules.values) {
+                line("inline V parse_${parser.name}_${rule.name}(V input);")
+                line("inline V parse_${parser.name}_${rule.name}$WITH_ERRORS(V input);")
+            }
         }
         line()
         for (enum in module.enums) for (item in enum.items) {
@@ -332,6 +338,8 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
         for (rule in parser.rules.values) {
             val entry = if (parser.binary) "rt::parse_binary" else "rt::parse_text"
             line("inline V parse_${p}_${rule.name}(V input) { auto& g = ${p}_g(); return $entry(g.r_${rule.name}, g.has_skip ? &g.skip : nullptr, &g.keywords, input); }")
+            // Lang.ruleWithErrors(src): recovers from syntax errors where the grammar says how (recover)
+            line("inline V parse_${p}_${rule.name}$WITH_ERRORS(V input) { auto& g = ${p}_g(); return ${entry}_with_errors(g.r_${rule.name}, g.has_skip ? &g.skip : nullptr, &g.keywords, input); }")
         }
         line("inline ${p}_grammar& ${p}_g() {")
         line("    static ${p}_grammar* grammar = [] {")
@@ -344,6 +352,7 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
                 continue
             }
             line("        $r.abstract = true;")
+            rule.recovery?.let { line("        $r.recovery = new rt::Recovery(${recovery(it, emptyMap(), inRule = false)});") }
             for (alt in rule.alternatives) {
                 when (alt.operator) {
                     null -> line("        $r.on([](rt::PScope& _s) -> V { return ${alternative(alt, null)}; });")
@@ -370,11 +379,30 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
 
     private fun alternative(alt: GrammarAlternative, leftName: String?): String {
         left = leftName
-        val options = alt.options.map { option(it) }
-        return options.singleOrNull() ?: "_s.one_of({${options.joinToString(", ") { thunk(it) }}})"
+        alt.options.singleOrNull()?.let { return option(it, alt.recovery) }
+        val options = alt.options.map { option(it, null) }
+        val choice = "_s.one_of({${options.joinToString(", ") { thunk(it) }}})"
+        return alt.recovery?.let { "_s.recover(rt::Recovery(${recovery(it, emptyMap(), inRule = true)}), ${thunk(choice)})" } ?: choice
     }
 
-    private fun option(option: GrammarOption): String = names.scoped {
+    /**
+     * `rt::Recovery{negate, cond, then, produce}`, as constructor arguments; [cells] are the option's labels. Inside a
+     * rule, the lambdas capture the scope `_s` and the labels and name their own parameter otherwise.
+     */
+    private fun recovery(recovery: GrammarRecovery, cells: Map<String, String>, inRule: Boolean): String {
+        val capture = if (inRule) "[&]" else "[]"
+        val sc = if (inRule) names.fresh("_s") else "_s"
+        val cond = "$capture(rt::PScope& $sc) -> V { return ${grammar(recovery.cond, emptyMap())}; }"
+        val then = recovery.then?.let { "$capture(rt::PScope& $sc) -> V { return ${grammar(it, emptyMap())}; }" } ?: "nullptr"
+        val produce = names.scoped {
+            val error = names.bind("error")
+            for ((name, _) in recovery.labels) cells[name]?.let { names.alias(name, "$it.or_null()") }
+            "$capture(rt::PScope& $sc, const V& $error) -> V { return ${expr(recovery.producer)}; }"
+        }
+        return "rt::Recovery{${recovery.negate}, $cond, $then, $produce}"
+    }
+
+    private fun option(option: GrammarOption, recovery: GrammarRecovery?): String = names.scoped {
         val cells = option.labels.map { (name, _) ->
             val cell = names.fresh("label_$name")
             names.alias(name, "$cell.get()")
@@ -382,10 +410,11 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
         }
         val labels = cells.toMap()
         val body = grammar(option.body, labels)
-        if (cells.isEmpty() && option.producer == null) body
+        if (cells.isEmpty() && option.producer == null && recovery == null) body
         else {
             val declarations = cells.joinToString(" ") { (name, cell) -> "rt::Label $cell(${string(name)});" }
-            val result = if (option.producer == null) "return $body;" else "$body; return ${expr(option.producer!!)};"
+            var result = if (option.producer == null) "return $body;" else "$body; return ${expr(option.producer!!)};"
+            if (recovery != null) result = "return _s.recover(${recovery(recovery, labels, inRule = true)}, [&]() -> V { $result });"
             "[&]() -> V { $declarations $result }()"
         }
     }
@@ -415,7 +444,7 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
             val items = e.items.joinToString(", ") { item ->
                 "{${thunk(grammar(item.expr, labels))}, ${item.label?.let { "&" + labels.getValue(it) } ?: "nullptr"}}"
             }
-            "_s.seq({$items}, ${e.valueIndex ?: -2})"
+            "_s.seq({$items}, ${e.valueIndex ?: -2}${e.pin?.let { ", $it" } ?: ""})"
         }
     }
 
@@ -458,6 +487,8 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
             type.name == EDGE -> "($v.tag == V::EDGE)"
             type.name == GRAPH -> "($v.tag == V::GRAPH)"
             type.name == SPAN -> "rt::rec_is($v, rt::SPAN_RID)"
+            type.name == PARSE_ERROR -> "rt::rec_is($v, rt::PARSE_ERROR_RID)"
+            type.name == PARSE_RESULT -> "rt::rec_is($v, rt::PARSE_RESULT_RID)"
             type.name in s.nodeNames -> isNode(s.nodeOf(type)!!, v)
             type.name in s.enumNames -> module.enums.first { it.name == type.name }.items
                 .joinToString(" || ", "(", ")") { "rt::rec_is($v, ${rid(type.name + "." + it.itemName)})" }
@@ -512,6 +543,7 @@ private class CppGeneration(private val module: LLIRModule, private val namespac
         is CreateRecord -> when (v.target.name) {
             EDGE -> call("rt::new_edge", *v.args.toTypedArray())
             SPAN -> call("rt::new_span", *v.args.toTypedArray())
+            PARSE_ERROR -> call("rt::new_parse_error", *v.args.toTypedArray())
             else -> "rt::new_rec(${rid(v.target.name)}, ${string(v.target.name)}, {${v.target.fields.keys.joinToString(", ") { string(it) }}}, false, ${list(v.args)})"
         }
         is CreateEnum -> if (v.target.fields.isEmpty()) "${itemConst(v.target)}()"

@@ -60,6 +60,8 @@ fun nameRole(context: ParserRuleContext, token: Token): ForgeNameRole? = when (c
     }
     // `node N(...): I by tree`
     is ForgeParser.ForwardingContext -> SOFT_KEYWORD.takeIf { token === context.by }
+    // `recover while ...`
+    is ForgeParser.RecoveryContext -> SOFT_KEYWORD.takeIf { token === context.whileWord }
     is ForgeParser.InhDefContext -> ATTRIBUTE.takeIf { token === context.attrName }
     is ForgeParser.InhImplContext -> when (token) {
         context.node -> TYPE_REFERENCE
