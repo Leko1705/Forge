@@ -38,6 +38,24 @@ class ForgeIdeCoreTest {
         }
     }
 
+    /**
+     * An analysis keeps nothing of the trees it analyzed: an IDE analyzes the file after every change, and memory
+     * that each analysis kept would run out (strings with interpolations kept their whole tree, and with it the text).
+     */
+    @Test
+    fun analysesKeepNoTrees() {
+        val text = "node A(n: int)\nsyn A.s: str = \"n is ${'$'}{this.n} and ${'$'}{this.n + 1}\"\nfun f(x: int): str = \"${'$'}x\""
+        val trees = (1..3).map {
+            ForgeSemantics.analyze(text, null, ForgeHost.DISK) { java.lang.ref.WeakReference(it.root) }!!
+        }
+        for (attempt in 1..50) {
+            if (trees.all { it.get() == null }) break
+            System.gc()
+            Thread.sleep(20)
+        }
+        assertTrue(trees.all { it.get() == null }, "the trees of the analyses are not collected")
+    }
+
     @Test
     fun theEditorLexerCoversEveryCharacter() {
         val text = "node A(n: int) // a node\n  syn A.x: int = 1 § /* open"

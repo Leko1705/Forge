@@ -18,9 +18,18 @@ import java.util.WeakHashMap
  * The parts of a string with interpolations, `"a ${x} b"`: the text between them as written (escapes not yet
  * replaced) and the expressions, which are children of the string in the tree; `null` for a plain string.
  */
-val ForgeParser.StringValueContext.interpolated: List<Any>? get() = interpolations[this]
+val ForgeParser.StringValueContext.interpolated: List<Any>? get() =
+    interpolations[this]?.map { if (it is InterpolatedChild) getChild(it.index) else it }
 
+/**
+ * The parts of the strings with interpolations: the texts, and for the expressions their index among the children of
+ * the string. Not the expressions themselves: their parent is the string, and a value that references its key keeps
+ * the entry of a weak map, with the whole tree and the text of its file, alive for ever.
+ */
 private val interpolations: MutableMap<ForgeParser.StringValueContext, List<Any>> = Collections.synchronizedMap(WeakHashMap())
+
+/** An expression of a string with interpolations: the child of the string at [index]. */
+private class InterpolatedChild(val index: Int)
 
 /**
  * What the grammar can not express, done after parsing [root]:
@@ -143,7 +152,7 @@ private fun expand(ctx: ForgeParser.StringValueContext, listener: org.antlr.v4.r
             if (expr != null) {
                 expr.parent = ctx
                 ctx.addAnyChild(expr)
-                parts += expr
+                parts += InterpolatedChild(ctx.childCount - 1)
             }
             i = close + 1
             continue
@@ -159,7 +168,7 @@ private fun expand(ctx: ForgeParser.StringValueContext, listener: org.antlr.v4.r
             if (expr != null) {
                 expr.parent = ctx
                 ctx.addAnyChild(expr)
-                parts += expr
+                parts += InterpolatedChild(ctx.childCount - 1)
             }
             i = stop
             continue
