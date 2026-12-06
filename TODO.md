@@ -7,47 +7,47 @@ Things found while writing the TScript compiler in Forge (`examples/tscript`), g
 
 ### Must
 
-- [ ] **Kotlin target: an enum variant named like its enum does not compile.**
+- [x] **Kotlin target: an enum variant named like its enum does not compile.** (fixed in Kotlin and Java)
   `enum Type { ..., Type(reflected: Type) }` generates a nested class `Type.Type` that shadows `Type` inside the
   sealed class, so every `Type` in it means the variant (Kotlin errors "expected 'Type' but got 'Type.Any'").
   Fix: qualify the enum's own name in the generated code (`tscript.Type`), or report an error in Forge.
   Workaround in tscript.forge: the variant is `Type.TypeOf`.
-- [ ] **Optional lists of nodes are not children.** A field `superArgs: List<Argument>?` is not in `__children`
+- [x] **Optional lists of nodes are not children.** (fixed: `List<N>?` holds children, also with `args[i] <-`) A field `superArgs: List<Argument>?` is not in `__children`
   and not claimed: its nodes get no inherited attributes (only the defaults) and collections do not visit them,
   so their errors are silently lost. Either support `List<N>?` like `List<N>`, or report an error/warning for it.
   Workaround: `callsSuper: bool, superArgs: List<Argument>`.
-- [ ] **Nodes built inside a list or lambda of a parser producer get no span.**
+- [x] **Nodes built inside a list or lambda of a parser producer get no span.** (fixed: they get the rule's span)
   `{ ds.map { VarDef(it.0, it.1) } }` or `{ [Function(...)] }`: only the node the rule returns gets the rule's span,
   so `spanOf` is null for the others (diagnostics at 0:0). Could give nodes without a span the span of the rule that
   produced them (all nodes in the produced value). Workaround: a rule per definition.
-- [ ] **Collections do not visit forward trees, so attributes that number nodes through a `coll` break for nodes
+- [x] (documented in the attributes reference) **Collections do not visit forward trees, so attributes that number nodes through a `coll` break for nodes
   in a `by` tree** (`root.functions.indexOf(copy)` is -1). This is documented behaviour, but it makes `by` hard to
   combine with numbering; worth a note in the docs or a way to include forward trees.
 
 ### Could
 
-- [ ] Precedence of `!!`, `as` and `is`: they bind looser than every binary operator (`a || b is T` is
+- [x] (done: `!!` is postfix, `as` above `*`, `is` below `in`) Precedence of `!!`, `as` and `is`: they bind looser than every binary operator (`a || b is T` is
   `(a || b) is T`, `it + x!!.y` is `(it + x)!!.y`, `!x!!.y` is `(!x)!!.y`). Surprising coming from Kotlin; consider
   making them postfix/high precedence, or warn when the left side is a binary expression.
-- [ ] `inh X.a { ... } where ...` is a syntax error; a `where` for all equations of an inh block would avoid helper
+- [x] (done) `inh X.a { ... } where ...` is a syntax error; a `where` for all equations of an inh block would avoid helper
   syn attributes.
-- [ ] `match` with a binding catch-all (`t -> ...`) is not supported ("can not find 't'"); only `_`.
-- [ ] `x is Def` on a `Stmt` is an error when the interfaces are unrelated (`can not cast 'Stmt' to 'Def'`), even
+- [x] (done: a new name binds) `match` with a binding catch-all (`t -> ...`) is not supported ("can not find 't'"); only `_`.
+- [x] (done) `x is Def` on a `Stmt` is an error when the interfaces are unrelated (`can not cast 'Stmt' to 'Def'`), even
   though a node can implement both (`for Function impl Stmt`). Should be allowed when some node implements both.
-- [ ] Node names that equal Kotlin types (`String`, `Int`, `Array`) shadow them for hand written Kotlin in the same
+- [x] (documented in Targets; the generated code was already safe) Node names that equal Kotlin types (`String`, `Int`, `Array`) shadow them for hand written Kotlin in the same
   package. Could generate nodes with a prefix/escape, or document it (drivers need `import kotlin.String`).
-- [ ] Empty list literals in `where` bindings and `if` branches often need a type (`e: List<Insn> = if ...`);
+- [x] (done for `if` and `match` branches; inference from later uses is not done) Empty list literals in `where` bindings and `if` branches often need a type (`e: List<Insn> = if ...`);
   inference from the other branch / the use would help.
 - [ ] A static attribute cycle check would have caught `Function.declType -> Parameter.type -> Identifier.type ->
   scope -> globalDecls -> Function.declType` at compile time; it was only found at run time ("depends on itself").
-- [ ] std: a way to get the IEEE 754 bits of a 64-bit float (`float` is 32-bit), e.g. a `double` type or
+- [x] (done: `str.doubleBits(): long`) std: a way to get the IEEE 754 bits of a 64-bit float (`float` is 32-bit), e.g. a `double` type or
   `str.doubleBits(): long`. tscript.forge needs an `ext fun str.realBits()` for this, so it only works in Kotlin.
 
 ## tscript.forge (examples/tscript)
 
 ### Must
 
-- [ ] Implement `ext fun str.realBits(): long` for the other targets (Java, Python, C++, Rust, OCaml, JavaScript),
+- [x] (tscript.forge uses `str.doubleBits()` of std now) Implement `ext fun str.realBits(): long` for the other targets (Java, Python, C++, Rust, OCaml, JavaScript),
   or replace it by Forge code (decimal to double needs big integers for correct rounding), so the compiler builds
   in every target like Kiln.
 - [ ] Imports are only checked at the bytecode level (the VM crashes on every `import`, see Tscript9 below). Run the
@@ -116,5 +116,6 @@ Things found while writing the TScript compiler in Forge (`examples/tscript`), g
 
 ## Intellij Plugin
 
-- Must: Ide runs often times out of memory when opening or working with a .forge file a longer time.
-The bigger the file the more it's a problem.
+- [x] Must: Ide runs often times out of memory when opening or working with a .forge file a longer time.
+The bigger the file the more it's a problem. (fixed: every analysis leaked its trees through the map of string
+interpolations; a test in forge-ide-core checks that analyses keep no trees)

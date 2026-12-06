@@ -755,6 +755,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
             "str.toInt" -> "__toInt($r)"
             "str.toLong" -> "__toLong($r)"
             "str.toFloat" -> "__toFloat($r)"
+            "str.doubleBits" -> "__doubleBits($r)"
             "str.indexOf" -> "$s.indexOf((String) (${a[0]}))"
             "str.startsWith" -> "$s.startsWith((String) (${a[0]}))"
             "str.endsWith" -> "$s.endsWith((String) (${a[0]}))"

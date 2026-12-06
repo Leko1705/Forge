@@ -14,6 +14,20 @@ the sign) and `>>>`. `+` on two strings concatenates them, and `++` concatenates
 `== != < > <= >=`, and the logical operators `&& || !` evaluate their right side only when needed.
 `x in xs` and `x !in xs` test for membership, as described under [Types](types.md#collections). `v is T` tests
 whether a value is of a type, and `v as T` converts between numeric types or treats a node as a more specific type.
+A node can also be tested for, and treated as, an interface that its own type does not implement, if some node
+implements both: `s is Def` for an `s: Stmt` when `for Function impl Stmt` makes a `Function` both.
+
+The operators bind as in Kotlin, from the tightest to the loosest:
+
+| Operators                                          | Example                                  |
+|----------------------------------------------------|------------------------------------------|
+| postfix: `.`, `?.`, calls, `[i]`, `!!`             | `a + b!!.c` is `a + ((b!!).c)`           |
+| prefix: `-`, `!`                                   | `-x!!` is `-(x!!)`                       |
+| `as`                                               | `a + b as T` is `a + (b as T)`           |
+| `* / %`, then `+ -`, then `<< >> >>>`, then `++`   |                                          |
+| `< > <= >=`, then `in !in`, then `is`              | `a \|\| b is T` is `a \|\| (b is T)`     |
+| `== !=`, then `&`, `\|`, `&&`, `^`, `\|\|`            |                                          |
+| `?:`, then `where`, then `if`                      |                                          |
 
 An operator can be given a meaning for a type that has none with an [operator function](functions.md#operator-functions),
 `op fun Vec.plus(o: Vec): Vec`.
@@ -21,7 +35,8 @@ An operator can be given a meaning for a type that has none with an [operator fu
 ## if
 
 `if c then a else b` is an expression, and both branches are required. Its type is the common type of the two
-branches.
+branches. An empty list, set or map in one branch takes its type from the other one, so `if c then [] else [1]` is a
+`List<int>` also where no type is expected, as in a `where`; the same holds for the cases of a `match`.
 
 ## match
 
@@ -37,8 +52,10 @@ fun Type.repr(): str = match this {
 
 A pattern is an enum item with patterns for its fields (`Type.ERROR(msg)`, `Type.ERROR(_)`), a tuple (`(0, s)`), a
 list of a fixed length (`[a, b]`), a list split into its first element and the rest (`head :: tail`), or a value
-such as `0`, `"+"`, `true`, `null` or a constant. Inside enum items, tuples and lists, a name is a variable that
-matches anything and names it, and `_` matches anything without naming it. A case can have a guard,
+such as `0`, `"+"`, `true`, `null`, a constant or a parameter. Inside enum items, tuples and lists, a name is a
+variable that matches anything and names it, and `_` matches anything without naming it. A whole pattern that is a
+new name, one that is not a constant, parameter or other value in scope, also matches anything and names the value:
+`n if n < 0 -> "negative"  n -> "positive"`. A case can have a guard,
 `Type.ERROR(m) if m == "" -> ...`, and then it only matches if the guard is true. `_ -> ...` as the last case
 matches everything the cases before it did not.
 

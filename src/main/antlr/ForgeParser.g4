@@ -95,7 +95,8 @@ forwarding: by=IDENT forward=expression;
 synDef: (modifier=IDENT)? SYN node=IDENT DOT attrName=IDENT COLON attrType=type (ASSIGN syn=expression)?;
 
 inhDef: INH attrName=IDENT COLON attrType=type ASSIGN init=expression;
-inhImpl: INH node=IDENT DOT attrName=IDENT LBRACE inhDelegate* RBRACE;
+// `inh Block.env { stmts[i] <- ... } where outer = this.env`: the bindings are for all equations of the block
+inhImpl: INH node=IDENT DOT attrName=IDENT LBRACE inhDelegate* RBRACE (WHERE binding (COMMA binding)*)?;
 inhDelegate: child=IDENT (LBRACKET key=expression RBRACKET)? RARROW value=expression;
 
 // circular(init) Node.attr: Type = body   -- fixpoint attribute
@@ -217,10 +218,15 @@ expression
     | callee=expression LPAREN (expression (COMMA expression)*)? RPAREN      # valueCall
     | container=expression LBRACKET lo=expression? COLON hi=expression? RBRACKET  # sliceAccess
     | container=expression LBRACKET key=expression RBRACKET                  # containerAccess
+    // x!!: postfix, as in Kotlin (`a + b!!.c` is `a + ((b!!).c)`)
+    | value=expression NOTNULL                                               # nullCheck
 
     // prefix unary: binds tighter than binary ops, looser than postfix
     | MINUS expression                                                       # negation
     | EXCLAMATIONMARK expression                                             # inversion
+
+    // x as T: tighter than the binary operators, as in Kotlin (`a + b as T` is `a + (b as T)`)
+    | value=expression AS ty=type                                            # cast
 
     | left=expression op=(STAR | SLASH | PERCENT) right=expression           # mulDivMod
     | left=expression op=(PLUS | MINUS) right=expression                     # addSub
@@ -229,6 +235,8 @@ expression
     | left=expression CONCAT right=expression                                # concat
     | left=expression op=(LT | GT | LEQ | GEQ) right=expression              # relational
     | left=expression op=(IN | NOTIN) right=expression                       # inOp
+    // x is T: just looser than `in`, tighter than `==`, `&&` and `||` (`a || b is T` is `a || (b is T)`)
+    | value=expression IS ty=type                                            # instanceOf
     | left=expression op=(EQUALS | NOTEQUALS) right=expression               # equality
     | left=expression IAND right=expression                                  # iand
     | left=expression IOR right=expression                                   # ior
@@ -237,9 +245,6 @@ expression
     | left=expression OR right=expression                                    # logicalOr
     | expr=expression ELVIS alt=expression                                   # elvis
 
-    | value=expression NOTNULL                                               # nullCheck
-    | value=expression AS ty=type                                            # cast
-    | value=expression IS ty=type                                            # instanceOf
     // x * y where x = 1, y: int = 2
     | expr=expression WHERE binding (COMMA binding)*                         # whereExpr
 

@@ -330,8 +330,8 @@ let to_long s =
   match Int64.of_string_opt (if t.[0] = '+' then String.sub t 1 (String.length t - 1) else t) with
   | Some v -> Long v
   | None -> fail ("not a long: \"" ^ t ^ "\"")
-let to_float s =
-  let t = str_of s in
+(* fails unless t is the text of a float: digits with an optional point and exponent *)
+let check_float_text t =
   let n = String.length t in
   let i = ref (if n > 0 && (t.[0] = '+' || t.[0] = '-') then 1 else 0) in
   let digits () = let start = !i in while !i < n && t.[!i] >= '0' && t.[!i] <= '9' do incr i done; !i - start in
@@ -343,8 +343,15 @@ let to_float s =
     if !i < n && (t.[!i] = '+' || t.[!i] = '-') then incr i;
     if digits () = 0 then ok := false
   end;
-  if not !ok || !i <> n then fail ("not a float: \"" ^ t ^ "\"");
+  if not !ok || !i <> n then fail ("not a float: \"" ^ t ^ "\"")
+let to_float s =
+  let t = str_of s in
+  check_float_text t;
   Float (f32 (float_of_string t))
+let double_bits s =
+  let t = str_of s in
+  check_float_text t;
+  Long (Int64.bits_of_float (float_of_string t))
 let join l sep = Str (String.concat (str_of sep) (List.map str_of (Array.to_list (items l))))
 let list_index_of l x =
   let a = items l in

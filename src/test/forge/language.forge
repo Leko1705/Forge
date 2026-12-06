@@ -162,7 +162,44 @@ fun Kind.show(): str = match this {
     Kind.Ref(r) -> "ref ${r.name}"
 }
 
+// ---- expressions: precedence of !!, as and is; match with a name; is on unrelated interfaces; [] from other branches
+
+node XItem
+node XStmt
+node XNamed
+node XFn(name: str): XStmt
+node XNote(text: str): XItem
+for XFn impl XItem
+for XFn impl XNamed
+node XLabel(name: str): XNamed
+record Box2 { inner: int? }
+fun postfix(a: int, b: Box2): str = "${a + b.inner!!} ${-b.inner!! * 2} ${a + 1 as int}"
+fun checks(s: XStmt, i: XItem, flag: bool): str = "${flag || s is XNamed} ${i is XStmt} ${!flag && i is XFn} ${i is XNamed == true}"
+fun named(x: int): str = match x {
+    0 -> "zero"
+    n if n < 0 -> "negative ${n}"
+    n -> "positive ${n + 1}"
+}
+const LIMIT = 10
+fun limit(x: int): str = match x { LIMIT -> "limit"  other -> "not ${other}" }
+fun emptyFirst(c: bool): int = (xs ++ [9]).size where xs = if c then [] else [1, 2]
+fun emptyCases(c: int): List<str> = match c { 0 -> []  1 -> ["one"]  _ -> ["many", "more"] }
+fun emptyMap(c: bool): int = m.size where m = if c then {:} else {"a": [1]}
+
+// a where for all the equations of an inh block
+node XBlock(items: List<XItem>, first: XItem, inner: XBlock?): XItem
+inh xdepth: int = 0
+inh XBlock.xdepth { items[i] <- base + i  first <- base * 2  inner <- base } where base = this.xdepth + 10, unused = 0
+syn XItem.depths: str = "${this.xdepth}"
+syn XBlock.depths: str = "[" + this.items.map { it.depths }.join(",") + " " + this.first.depths + (if this.inner == null then "" else " " + this.inner.depths) + "]"
+fun inhWhere(): str = XBlock([XNote("a"), XNote("b")], XFn("f"), XBlock([XNote("c")], XNote("d"), null)).depths
+
+fun expressions(): str = inhWhere() + "; " + postfix(1, Box2(4)) + "; " + checks(XFn("f"), XFn("g"), false) + " " + checks(XFn("f"), XNote("n"), true) + "; "
+    + named(0) + " " + named(-2) + " " + named(5) + "; " + limit(10) + " " + limit(3) + "; "
+    + "${emptyFirst(true)} ${emptyFirst(false)} ${emptyCases(0).size} ${emptyCases(5).size} ${emptyMap(true)} ${emptyMap(false)}"
+
 fun report(): List<str> = [
+    expressions(),
     modules(),
     traits(),
     traitParameters(),

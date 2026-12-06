@@ -444,8 +444,8 @@ inline V to_long(const V& s) {
     }
     fail("not a long: \"" + t + "\"");
 }
-inline V to_float(const V& s) {
-    const std::string& t = str_of(s);
+/** Fails unless [t] is the text of a float: digits with an optional point and exponent. */
+inline void check_float_text(const std::string& t) {
     size_t n = t.size(), i = n > 0 && (t[0] == '+' || t[0] == '-') ? 1 : 0;
     auto digits = [&] { size_t start = i; while (i < n && t[i] >= '0' && t[i] <= '9') i++; return i - start; };
     size_t whole = digits(), fraction = 0;
@@ -457,7 +457,19 @@ inline V to_float(const V& s) {
         if (digits() == 0) ok = false;
     }
     if (!ok || i != n) fail("not a float: \"" + t + "\"");
+}
+inline V to_float(const V& s) {
+    const std::string& t = str_of(s);
+    check_float_text(t);
     return F(std::strtof(t.c_str(), nullptr));
+}
+inline V double_bits(const V& s) {
+    const std::string& t = str_of(s);
+    check_float_text(t);
+    double d = std::strtod(t.c_str(), nullptr);
+    int64_t bits;
+    std::memcpy(&bits, &d, sizeof bits);
+    return Lg(bits);
 }
 inline V join_str(const V& l, const V& sep) {
     std::string r;

@@ -673,6 +673,7 @@ private class JavaScriptGeneration(private val module: LLIRModule, private val m
             "float.str" -> "\$showFloat($r)"
             "str.toInt" -> "\$toInt($r)"
             "str.toFloat" -> "\$toFloat($r)"
+            "str.doubleBits" -> "\$doubleBits($r)"
             "str.indexOf" -> "$r.indexOf(${a[0]})"
             "str.startsWith" -> "$r.startsWith(${a[0]})"
             "str.endsWith" -> "$r.endsWith(${a[0]})"

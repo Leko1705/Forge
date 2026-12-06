@@ -125,19 +125,21 @@ class Dependency private constructor(context: Context) {
     private fun checkCyclicDependencies(root: ForgeParser.RootContext) {
         val references = mutableMapOf<Symbol, MutableSet<Symbol>>()
 
-        fun add(sym: Symbol, tree: ParseTree) {
-            references.getOrPut(sym) { mutableSetOf() } += collectReferences(tree)
+        fun add(sym: Symbol, tree: ParseTree, sameNode: Boolean = false) {
+            references.getOrPut(sym) { mutableSetOf() } += collectReferences(tree, sameNode)
         }
 
+        // the equations of attributes depend on the attributes of their own node, those read on `this`; reading one
+        // on another node, `this.next.len` in `syn L.len`, recurses through the tree and is no cycle
         for (synImpl in root.synDef()) {
             if (synImpl.syn == null) continue
-            add(synImpl.symbol ?: continue, synImpl)
+            add(synImpl.symbol ?: continue, synImpl, sameNode = true)
         }
         for (circular in root.circularDef()) {
-            add(circular.symbol ?: continue, circular)
+            add(circular.symbol ?: continue, circular, sameNode = true)
         }
         for (forwarding in root.nodeDef().mapNotNull { it.forwarding() } + root.nodeInterfaceImpl().mapNotNull { it.forwarding() }) {
-            add(forwarding.symbol ?: continue, forwarding.forward)
+            add(forwarding.symbol ?: continue, forwarding.forward, sameNode = true)
         }
         for (func in root.function()) {
             add(func.symbol ?: continue, func)
@@ -183,14 +185,25 @@ class Dependency private constructor(context: Context) {
     }
 
 
-    private fun collectReferences(tree: ParseTree): Set<Symbol> {
+    /**
+     * The functions, constants and attributes [tree] uses. With [sameNode], only the attributes it reads on `this`
+     * (or without a receiver); functions use the attributes of their arguments, which may be `this`, so all count.
+     */
+    private fun collectReferences(tree: ParseTree, sameNode: Boolean = false): Set<Symbol> {
         val found = mutableSetOf<Symbol>()
+        fun onThis(receiver: ForgeParser.ExpressionContext): Boolean =
+            receiver is ForgeParser.ThisExprContext || receiver is ForgeParser.EnclosedContext && onThis(receiver.expression())
+        fun member(symbol: Symbol?, receiver: ForgeParser.ExpressionContext) {
+            if (symbol == null) return
+            if (sameNode && symbol is NodeBoundAttributeSymbol && !onThis(receiver)) return
+            found.add(symbol)
+        }
         fun visit(t: ParseTree) {
             when (t) {
                 is ForgeParser.FunctionCallContext ->  if (t.symbol != null) found.add(t.symbol!!)
-                is ForgeParser.MethodCallContext -> if (t.symbol != null) found.add(t.symbol!!)
+                is ForgeParser.MethodCallContext -> member(t.symbol, t.receiver)
                 is ForgeParser.IdentifierContext -> if (t.symbol != null) found.add(t.symbol!!)
-                is ForgeParser.FieldAccessContext -> if (t.symbol != null) found.add(t.symbol!!)
+                is ForgeParser.FieldAccessContext -> member(t.symbol, t.receiver)
             }
             for (i in 0 until t.childCount) visit(t.getChild(i))
         }

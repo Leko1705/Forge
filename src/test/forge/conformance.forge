@@ -388,7 +388,7 @@ inh MGroup.mgroup { items[i] <- this  more[i] <- this }
 coll MGroup.names: List<str> = []
 contrib MDecl -> this.mgroup!!.names = names ++ [this.name + ":" + this.seen]
 fun optionalChildren(): List<str> = [
-    "optional children " + g.names.join(" ") + " " + (g.added!!).map { it.seen }.join(" ") + " " + MGroup(null, null).names.size.text()
+    "optional children " + g.names.join(" ") + " " + g.added!!.map { it.seen }.join(" ") + " " + MGroup(null, null).names.size.text()
 ] where g = MGroup([MDecl("a"), MDecl("b")], [null, MDecl("c")])
 
 fun seenOf(d: MDecl?): str = if d == null then "none" else d.seen
@@ -584,6 +584,7 @@ fun standard(): str = "std " + strs(["a", "b"].union(["b", "c"])) + " " + ints([
     + " " + 3.max(7).text() + " " + 3.min(7).text() + " " + (0 - 4).abs().text() + " " + strs(floats2())
     + " " + firstOf(["x"], "y") + firstOf([], "y") + " " + firstOf([5], 6).text() + " " + strs(keysOf({"k": 1}))
     + " " + ([7, 8].second() ?: 0).text() + " " + (["a"].second() ?: "none")
+    + " " + "1.0".doubleBits().str() + " " + "-0.1".doubleBits().str() + " " + "1e400".doubleBits().str()
 fun floats2(): List<str> = [[1.5, 2.5].sum().str(), [1.5, 0.5].max().str(), [1.5, 0.5].min().str(), 1.5.max(2.5).str()]
 
 // ---- the report -------------------------------------------------------------------------------------

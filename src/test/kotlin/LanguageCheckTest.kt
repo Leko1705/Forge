@@ -190,4 +190,58 @@ class LanguageCheckTest {
         assertError("but got Named", named + "fun f(x: Named): int = x")
         assertError("is not a 'Named'", named + "fun hello(x: Named): str = x.name()\nfun f(): str = hello(1)")
     }
+
+    @Test
+    fun postfixAndTypeOperatorsBindLikeKotlin() {
+        // `!!` is postfix, `as` binds tighter than the arithmetic operators, `is` tighter than `==`, `&&` and `||`
+        assertOk("record B { n: int? }\nfun f(a: int, b: B): int = a + b.n!! * -b.n!!")
+        assertOk("fun f(a: int, x: int?): int = a + x as int")
+        assertOk("node A(n: int)\nfun f(c: bool, a: A?): bool = c || a is A")
+        assertOk("node A(n: int)\nfun f(a: A?): bool = a is A == true")
+    }
+
+    @Test
+    fun matchWithAName() {
+        // a new name matches everything and names the value; a name in scope is compared with
+        assertError("unreachable case", "fun f(x: int, n: int): int = match x { n -> 1  m -> m }\nfun g(x: int): int = match x { m -> m  _ -> 0 }")
+        assertOk("fun f(x: int): int = match x { 0 -> 1  n -> n * 2 }")
+        assertOk("fun f(x: int?): int = match x { null -> 0  n -> n!! }")
+        assertOk("const LIMIT = 3\nfun f(x: int): int = match x { LIMIT -> 0  _ -> 1 }")
+        // the names a case binds are its own
+        assertError("can not find 'v'", "enum O { SOME(v: int), NONE }\nfun f(o: O): int = match o {\n O.SOME(v) -> v\n _ -> v\n}")
+        // it covers all values: a case after it is never reached
+        assertError("unreachable case", "fun f(x: int): int = match x { n -> n  0 -> 1 }")
+        assertError("does not cover", "const LIMIT = 3\nfun f(x: int): int = match x { LIMIT -> 0 }")
+    }
+
+    @Test
+    fun isOnInterfacesThatANodeImplementsBoth() {
+        val nodes = "node Stmt\nnode Def\nnode Fun(name: str): Def\nfor Fun impl Stmt\nnode Var(name: str): Def\nnode Skip(): Stmt\n"
+        assertOk(nodes + "fun f(s: Stmt): bool = s is Def\nfun g(d: Def): Stmt = d as Stmt")
+        // no node is both
+        assertError("can not cast", "node Stmt\nnode Def\nnode Var(name: str): Def\nnode Skip(): Stmt\nfun f(s: Stmt): bool = s is Def")
+    }
+
+    @Test
+    fun emptyLiteralsTakeTheTypeOfTheOtherBranches() {
+        assertOk("fun f(c: bool): int = xs.size where xs = if c then [] else [1]")
+        assertOk("fun f(c: int): int = xs.size where xs = match c { 0 -> []  1 -> [\"a\"]  _ -> [\"b\", \"c\"] }")
+        assertOk("fun f(c: bool): int = m.size where m = if c then {:} else {\"a\": 1}")
+        assertError("can not infer", "fun f(): int = xs.size where xs = []")
+    }
+
+    @Test
+    fun inhBlocksWithWhere() {
+        val nodes = "node B(items: List<B>, first: B?)\ninh depth: int = 0\n"
+        assertOk(nodes + "inh B.depth { items[i] <- d + i  first <- d } where d = this.depth + 1")
+        assertError("can not find 'nope'", nodes + "inh B.depth { items[i] <- nope } where d = this.depth")
+    }
+
+    @Test
+    fun attributesMayRecurseThroughTheTree() {
+        // the same attribute of a child is no cycle, also of a child of the same kind of node
+        assertOk("node L(next: L?)\nsyn L.len: int = if this.next == null then 1 else 1 + this.next.len")
+        assertOk("node T(kids: List<T>)\nsyn T.count: int = this.kids.fold(1) { acc, k -> acc + k.count }")
+        assertError("cyclic dependency", "node A(n: int)\nsyn A.x: int = this.y\nsyn A.y: int = this.x")
+    }
 }

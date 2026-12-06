@@ -563,6 +563,11 @@ fun __toFloat(s: kotlin.String): kotlin.Float {
     return s.toFloat()
 }
 
+fun __doubleBits(s: kotlin.String): kotlin.Long {
+    if (!s.matches(kotlin.text.Regex("[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?"))) kotlin.error("not a float: \"" + s + "\"")
+    return java.lang.Double.doubleToLongBits(s.toDouble())
+}
+
 fun __split(s: kotlin.String, separator: kotlin.String): kotlin.collections.List<kotlin.String> {
     if (separator.isEmpty()) kotlin.error("the separator of split is empty")
     return s.split(separator)

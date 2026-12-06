@@ -289,7 +289,8 @@ pub mod rt {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { fail(format!("not a long: \"{}\"", t)) }
         match t.trim_start_matches('+').parse::<i64>() { Ok(v) => V::Long(v), Err(_) => fail(format!("not a long: \"{}\"", t)) }
     }
-    pub fn to_float(a: &V) -> V {
+    /** Fails unless the text is that of a float: digits with an optional point and exponent. */
+    fn check_float_text(a: &V) {
         let t = str_of(a).as_bytes();
         let n = t.len();
         let mut i = if n > 0 && (t[0] == b'+' || t[0] == b'-') { 1 } else { 0 };
@@ -304,7 +305,14 @@ pub mod rt {
             if digits(&mut i) == 0 { ok = false; }
         }
         if !ok || i != n { fail(format!("not a float: \"{}\"", str_of(a))) }
+    }
+    pub fn to_float(a: &V) -> V {
+        check_float_text(a);
         V::Float(str_of(a).parse::<f32>().unwrap())
+    }
+    pub fn double_bits(a: &V) -> V {
+        check_float_text(a);
+        V::Long(str_of(a).parse::<f64>().unwrap().to_bits() as i64)
     }
     pub fn join_str(l: &V, sep: &V) -> V { s(&items(l).iter().map(|x| str_of(x).to_string()).collect::<Vec<_>>().join(str_of(sep))) }
     pub fn list_index_of(l: &V, x: &V) -> V { V::Int(items(l).iter().position(|y| eq(x, y)).map(|i| i as i32).unwrap_or(-1)) }

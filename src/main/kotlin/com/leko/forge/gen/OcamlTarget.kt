@@ -533,6 +533,7 @@ private class OcamlGeneration(private val module: LLIRModule) {
             "float.str" -> "(Str (Rt.show_float (Rt.float_of (${expr(b.receiver!!)}))))"
             "str.toInt" -> rt("to_int")
             "str.toFloat" -> rt("to_float")
+            "str.doubleBits" -> rt("double_bits")
             "str.indexOf" -> rt("str_index_of")
             "str.startsWith" -> "(Bool ${rt("starts_with")})"
             "str.endsWith" -> "(Bool ${rt("ends_with")})"

@@ -587,6 +587,7 @@ private class RustGeneration(private val module: LLIRModule, private val moduleN
             "float.str" -> "rt::s(&rt::show_float(rt::float_of(${r(b.receiver!!)})))"
             "str.toInt" -> rt("to_int")
             "str.toFloat" -> rt("to_float")
+            "str.doubleBits" -> rt("double_bits")
             "str.indexOf" -> rt("str_index_of")
             "str.startsWith" -> rt("starts_with")
             "str.endsWith" -> rt("ends_with")

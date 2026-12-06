@@ -189,9 +189,11 @@ class Attr private constructor(context: Context) {
             if (values.isEmpty()) return block()
             val env = this.env
             this.env = env.copy(value = env.value.copy(nonNull = env.value.nonNull + values))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         /**
@@ -255,17 +257,21 @@ class Attr private constructor(context: Context) {
         private inline fun <T> withExpected(expected: Type, block: () -> T): T {
             val env = this.env
             this.env = env.copy(value = env.value.copy(expected = expected, inherited = false))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         private inline fun <T> asReceiver(block: () -> T): T {
             val env = this.env
             this.env = env.copy(value = env.value.copy(inherited = true))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         /** What is expected of the expression being checked, if it is a reason to infer type arguments. */
@@ -274,9 +280,11 @@ class Attr private constructor(context: Context) {
         private inline fun <T> withPending(pending: Set<String>, block: () -> T): T {
             val env = this.env
             this.env = env.copy(value = env.value.copy(pending = pending))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         /** Whether a type is known: it has none of the type parameters still to be inferred ([AttributeContext.pending]). */
@@ -285,44 +293,61 @@ class Attr private constructor(context: Context) {
         private inline fun <T> withoutExpected(block: () -> T): T {
             val env = this.env
             this.env = env.copy(value = env.value.copy(expected = null, inherited = false))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         private inline fun <T> withMatched(matched: Type, block: () -> T): T {
             val env = this.env
             this.env = env.copy(value = env.value.copy(matched = matched))
-            val res = block()
-            this.env = env
-            return res
+            try {
+                return block()
+            } finally {
+                this.env = env
+            }
         }
 
         private inline fun withReceiver(receiver: Type?, block: () -> Unit) {
             val prev = this.env
             this.env = prev.copy(value = prev.value.copy(receiver = receiver))
-            block()
-            this.env = prev
+            try {
+                block()
+            } finally {
+                this.env = prev
+            }
         }
 
         private inline fun withDelegateIndexVarEnabled(block: () -> Unit) {
             this.env.value.delegateIndexVarEnabled = true
-            block()
-            this.env.value.delegateIndexVarEnabled = false
+            try {
+                block()
+            } finally {
+                this.env.value.delegateIndexVarEnabled = false
+            }
         }
 
         private inline fun withFlow(receiver: Type, block: () -> Unit) {
             val prev = this.env
             this.env = prev.child(prev.value.copy(scope = Scope(), receiver = receiver, inFlow = true))
-            block()
-            this.env = prev
+            try {
+                block()
+            } finally {
+                this.env = prev
+            }
         }
 
         private inline fun withChildScope(block: () -> Unit) {
             val env = this.env
             this.env = env.child(env.value.copy(scope = Scope()))
-            block()
-            this.env = env
+            // also when the block returns from the enclosing function: its names must not leak into what follows
+            try {
+                block()
+            } finally {
+                this.env = env
+            }
         }
 
         /** Whether a receiver is a value or a type (`Type.INT`); a call, also of a constructor, is a value. */
@@ -484,7 +509,10 @@ class Attr private constructor(context: Context) {
 
             withExpected(attrSym?.type ?: ErrorType) {
                 withReceiver(nodeSym.type) {
-                    ctx.inhDelegate().forEach { it.accept(this) }
+                    // `{ ... } where a = ...`: the bindings are for all the equations
+                    attribBindings(ctx, ctx.binding()) {
+                        ctx.inhDelegate().forEach { it.accept(this) }
+                    }
                 }
             }
 
@@ -866,7 +894,17 @@ class Attr private constructor(context: Context) {
             if (from in numeric && to in numeric) return true
             val f = if (from is OptionalType) from.elem else from
             val t = if (to is OptionalType) to.elem else to
-            return types.isAssignable(t, f) || types.isAssignable(f, t)
+            return types.isAssignable(t, f) || types.isAssignable(f, t) || haveCommonNode(f, t)
+        }
+
+        /**
+         * Whether a node can be of both types: two interface nodes that a concrete node implements both of, as a
+         * `Stmt` that is a `Def` (`for Function impl Stmt`), although neither interface implements the other.
+         */
+        private fun haveCommonNode(a: Type, b: Type): Boolean {
+            if (a !is ComplexType || b !is ComplexType) return false
+            if (resolve.resolve(a) !is NodeSymbol || resolve.resolve(b) !is NodeSymbol) return false
+            return symTab.concreteNodes.values.any { types.isAssignable(a, it.type) && types.isAssignable(b, it.type) }
         }
 
         override fun visitListLiteral(ctx: ForgeParser.ListLiteralContext): Type {
@@ -1403,9 +1441,36 @@ class Attr private constructor(context: Context) {
         override fun visitIfElse(ctx: ForgeParser.IfElseContext): Type {
             val cond = ctx.cond.attribType()
             chk.checkAssignable(BoolType, cond)
-            val then = withNonNull(nonNullWhere(ctx.cond, true)) { ctx.then.attribType() }
-            val alt = withNonNull(nonNullWhere(ctx.cond, false)) { ctx.alt.attribType() }
-            return ctx.setType(chk.checkShareCommonSuperType(then, alt, env.value.expected))
+            val branches = listOf(ctx.then to true, ctx.alt to false)
+            val types = inferringEmpty(branches.map { it.first }) { i -> withNonNull(nonNullWhere(ctx.cond, branches[i].second)) { branches[i].first.attribType() } }
+            return ctx.setType(chk.checkShareCommonSuperType(types[0], types[1], env.value.expected))
+        }
+
+        /** An empty list, set or map literal: `[]`, `{}` or `{:}`, whose type comes from where it is used. */
+        private fun isEmptyLiteral(e: ForgeParser.ExpressionContext): Boolean = when (e) {
+            is ForgeParser.ListLiteralContext -> e.expression().isEmpty()
+            is ForgeParser.SetLiteralContext -> e.expression().isEmpty()
+            is ForgeParser.EmptyMapLiteralContext -> true
+            is ForgeParser.EnclosedContext -> isEmptyLiteral(e.expression())
+            else -> false
+        }
+
+        /**
+         * The types of the alternative values [values] of an `if` or a `match` ([attrib] attributes the one at an
+         * index). Without an expected collection type, the empty literals among them (`if c then [] else [1]`) are of the type
+         * of the others: those are attributed first.
+         */
+        private fun inferringEmpty(values: List<ForgeParser.ExpressionContext?>, attrib: (Int) -> Type): List<Type> {
+            val empty = values.indices.filter { i -> values[i]?.let(::isEmptyLiteral) == true }
+            // an expected collection type is the type of the empty literals (other expected types do not help them)
+            val expected = env.value.expected.let { if (it is OptionalType) it.elem else it }
+            val typed = expected is ListType || expected is SetType || expected is MapType
+            if (typed || empty.isEmpty() || empty.size == values.size) return values.indices.map(attrib)
+            val types = arrayOfNulls<Type>(values.size)
+            for (i in values.indices) if (i !in empty) types[i] = attrib(i)
+            val known = types.filterNotNull().filter { it != ErrorType && it != NullType }.firstOrNull()?.let { if (it is OptionalType) it.elem else it }
+            for (i in empty) types[i] = if (known == null) attrib(i) else withExpected(known) { attrib(i) }
+            return types.map { it!! }
         }
 
         override fun visitThisExpr(ctx: ForgeParser.ThisExprContext): Type {
@@ -1419,12 +1484,9 @@ class Attr private constructor(context: Context) {
                 log.diag(noMatchCaseSpecified(ctx.MATCH().span))
             }
             withMatched(matched) {
-                matchCaseReturnTypes.addAll(ctx.matchCase().map {
-                    it.attribType()
-                })
-                if (ctx.alt != null) {
-                    matchCaseReturnTypes.add(ctx.alt.attribType())
-                }
+                val cases = ctx.matchCase()
+                val values = cases.map { it.value } + listOfNotNull(ctx.alt)
+                matchCaseReturnTypes.addAll(inferringEmpty(values) { i -> if (i < cases.size) cases[i].attribType() else ctx.alt.attribType() })
             }
             return ctx.setType(chk.checkAllAssignable(matchCaseReturnTypes, env.value.expected))
         }
@@ -1448,6 +1510,17 @@ class Attr private constructor(context: Context) {
 
         override fun visitPattern(ctx: ForgeParser.PatternContext): Type {
             val expected = env.value.expected!!
+            // `t -> ...`: a new name matches everything and names the value; a name in scope is a value to compare with
+            val name = ctx.exprPattern()?.expression() as? ForgeParser.IdentifierContext
+            if (name != null && isBindingPattern(name.IDENT().text)) {
+                val sym = VarSymbol(name.IDENT().text, expected, name.IDENT().span)
+                env.value.scope.enter(sym)
+                name.setSym(sym)
+                name.setType(expected)
+                ctx.exprPattern().attach("binding", sym)
+                ctx.exprPattern().setType(expected)
+                return ctx.setType(expected)
+            }
             return ctx.setType(if (ctx.exprPattern() != null) {
                 chk.checkAssignable(expected, ctx.exprPattern().attribType())
             } else if (ctx.typePattern() != null) {
@@ -1462,6 +1535,13 @@ class Attr private constructor(context: Context) {
                 throw AssertionError("Should not reach here")
             })
         }
+
+        /**
+         * Whether a name as a whole pattern binds the value: if it names nothing. A constant, a parameter or a local
+         * variable is a value that the matched one is compared with.
+         */
+        private fun isBindingPattern(name: String): Boolean =
+            lookupLocal(name) == null && symTab.constants[name] == null && resolve.resolve(name) == null
 
         override fun visitWildcardPattern(ctx: ForgeParser.WildcardPatternContext): Type {
             return ctx.setType(env.value.expected!!)
@@ -1911,7 +1991,16 @@ class Attr private constructor(context: Context) {
          * their values are computed in the order of their dependencies.
          */
         override fun visitWhereExpr(ctx: ForgeParser.WhereExprContext): Type {
-            val bindings = ctx.binding()
+            var result: Type = ErrorType
+            attribBindings(ctx, ctx.binding()) { result = ctx.expr.attribType() }
+            return ctx.setType(result)
+        }
+
+        /**
+         * The [bindings] of a `where` of [ctx], in the order of their dependencies (attached to [ctx] as "order"), and
+         * then [body] in a scope with them.
+         */
+        private fun attribBindings(ctx: ParserRuleContext, bindings: List<ForgeParser.BindingContext>, body: () -> Unit) {
             val names = mutableMapOf<String, ForgeParser.BindingContext>()
             for (b in bindings) {
                 for (n in b.boundNames()) {
@@ -1937,7 +2026,6 @@ class Attr private constructor(context: Context) {
                 order += b
             }
             bindings.forEach { visit(it, emptyList()) }
-            var result: Type = ErrorType
             withChildScope {
                 for (b in order) {
                     val declared = b.ty?.let { chk.checkExists(it.toType().withTypeParams(currentTypeParams), it) }
@@ -1957,9 +2045,8 @@ class Attr private constructor(context: Context) {
                     b.attach("symbols", symbols)
                 }
                 ctx.attach("order", order.toList())
-                result = ctx.expr.attribType()
+                body()
             }
-            return ctx.setType(result)
         }
 
         private fun ForgeParser.BindingContext.boundNames(): List<org.antlr.v4.runtime.Token> = if (name != null) listOf(name) else names

@@ -101,6 +101,11 @@
         if (!t.matches("[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?")) throw new ForgeError("not a float: \"" + t + "\"");
         return Float.parseFloat(t);
     }
+    static Long __doubleBits(Object s) {
+        String t = (String) s;
+        if (!t.matches("[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?")) throw new ForgeError("not a float: \"" + t + "\"");
+        return Double.doubleToLongBits(Double.parseDouble(t));
+    }
     static java.util.List<Object> __split(Object s, Object sep) {
         String t = (String) s, p = (String) sep;
         if (p.isEmpty()) throw new ForgeError("the separator of split is empty");

@@ -357,7 +357,8 @@ class LLIR private constructor(private val context: Context) {
             } else access
             val key = delegate.key?.transform()
             val binder = delegate.binder?.let { LocalRef(it.name, it.type) }
-            val value = delegate.value.transform()
+            // the bindings of `{ ... } where ...` are for each equation
+            val value = valueTransformer.withBindings(ctx, delegate.value.transform())
             val map = childSym.type as? MapType
             if (map != null && key != null) {
                 // the values of the map are the children; the key of the child is the one at its index
@@ -964,10 +965,13 @@ class LLIR private constructor(private val context: Context) {
         }
 
         /** `body where a = 1, b = a + 1`: nested Lets, in the order of the dependencies of the values. */
-        override fun visitWhereExpr(ctx: ForgeParser.WhereExprContext): Value {
+        override fun visitWhereExpr(ctx: ForgeParser.WhereExprContext): Value = withBindings(ctx, ctx.expr.transform())
+
+        /** [body] in the scope of the bindings of the `where` of [ctx]: nested Lets, in the order of their dependencies. */
+        fun withBindings(ctx: ParserRuleContext, body: Value): Value {
             @Suppress("UNCHECKED_CAST")
-            val order = TreeAttributes.attributes[ctx]?.get("order") as List<ForgeParser.BindingContext>
-            var result = ctx.expr.transform()
+            val order = TreeAttributes.attributes[ctx]?.get("order") as? List<ForgeParser.BindingContext> ?: return body
+            var result = body
             for (b in order.reversed()) {
                 @Suppress("UNCHECKED_CAST")
                 val symbols = TreeAttributes.attributes[b]?.get("symbols") as List<VarSymbol>
@@ -1038,6 +1042,8 @@ class LLIR private constructor(private val context: Context) {
         }
 
         override fun visitExprPattern(ctx: ForgeParser.ExprPatternContext): MatchPattern {
+            // a name that binds the value (`t -> ...`)
+            (TreeAttributes.attributes[ctx]?.get("binding") as? VarSymbol)?.let { return BindPattern(LocalRef(it.name, it.type)) }
             return ValuePattern(ctx.expression().transform())
         }
 

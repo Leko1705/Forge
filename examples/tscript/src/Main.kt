@@ -10,9 +10,6 @@ private const val USAGE = "usage: tscriptc <file.tscript> [-d <dir>] [--listing]
 
 // tscript.forge declares nodes named String, Int and Array: the imports above make the Kotlin types win here
 
-/** The bits of the IEEE 754 double of a Real literal, for the constant pool (an `ext fun` of tscript.forge). */
-fun String.realBits(): Long = java.lang.Double.doubleToLongBits(this.toDouble())
-
 /**
  * The TScript compiler: `tscriptc test.tscript -d out` writes `out/<module>.tscriptc`, which the Tscript9 VM runs
  * with `tscript -m <module> -r out`. `--listing` prints the instructions of every function.

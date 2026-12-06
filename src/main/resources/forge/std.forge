@@ -81,6 +81,13 @@ ext fun str.toInt(): int
 ext fun str.toFloat(): float
 
 /**
+ * The bits of the 64-bit floating point number (IEEE 754, a double) the whole text is, as Java's
+ * `Double.doubleToLongBits(Double.parseDouble(text))`: `"1.0".doubleBits()` is `4607182418800017408L`. For writing
+ * numbers more precise than a `float`, e.g. into binary files. The text is that of [toFloat]; fails for any other.
+ */
+ext fun str.doubleBits(): long
+
+/**
  * The long the whole text is: an optional sign and digits; fails for any other text.
  */
 ext fun str.toLong(): long

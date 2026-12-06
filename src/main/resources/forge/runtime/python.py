@@ -153,6 +153,11 @@ def _to_float(s):
         raise ForgeError("not a float: \"" + s + "\"")
     return _f32(float(s))
 
+def _double_bits(s):
+    if not _FLOAT.fullmatch(s):
+        raise ForgeError("not a float: \"" + s + "\"")
+    return _struct.unpack("<q", _struct.pack("<d", float(s)))[0]
+
 def _char_at(s, i):
     return _get(s, i)
 

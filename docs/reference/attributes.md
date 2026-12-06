@@ -54,7 +54,14 @@ inh Function.env { body <- this.env ++ this.params }
 Inside the braces, `this` is the parent. A child that is a single node is named by its field, `body <- ...`. For a
 list of children, `stmts[i] <- ...` gives the value for each element, and `i` is its index. For a map of children (see
 child attributes below), `byName[k] <- ...` gives the value by the key `k`. One `inh` block can have equations for
-several children.
+several children. A `where` after the braces names values for all its equations:
+
+```
+inh Block.env {
+    stmts[i] <- outer ++ this.stmts[0:i].map { it.declared }
+    result <- outer
+} where outer = this.env ++ this.locals
+```
 
 A child that its parent has no equation for gets the parent's own value. So an attribute passes down through any
 number of nodes that don't mention it, and an equation only needs to be written where the value changes. A node with

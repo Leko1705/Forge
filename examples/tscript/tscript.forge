@@ -1558,9 +1558,6 @@ fun u4(v: int): List<int> = [v >>> 24, v >> 16 & 255, v >> 8 & 255, v & 255]
 fun u8(v: long): List<int> = [0:8].map { ((v >>> (56 - 8 * it)) & 255L) as int }
 fun cstr(s: str): List<int> = s.utf8() ++ [0]
 
-/** The bits of the double a literal of a Real denotes (implemented by the program around the compiler). */
-ext fun str.realBits(): long
-
 /** The constants a constant refers to, before it. */
 fun Const.all(): List<Const> = match this {
     Const.RANGE(from, to) -> from.all() ++ to.all() ++ [this]
@@ -1575,7 +1572,7 @@ fun Insn.constants(): List<Const> = match this {
 }
 fun Const.entry(pool: Map<Const, int>): List<int> = match this {
     Const.INT(value) -> [0] ++ u4(value)
-    Const.REAL(text) -> [1] ++ u8(text.realBits())
+    Const.REAL(text) -> [1] ++ u8(text.doubleBits())
     Const.STRING(text) -> [2] ++ cstr(text)
     Const.BOOL(value) -> [3, if value then 1 else 0]
     Const.NULL -> [4]

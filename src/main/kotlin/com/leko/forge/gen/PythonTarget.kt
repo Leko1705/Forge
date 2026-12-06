@@ -619,6 +619,7 @@ private class PythonGeneration(private val module: LLIRModule, private val modul
             "float.str" -> "_show_float($r)"
             "str.toInt" -> "_to_int($r)"
             "str.toFloat" -> "_to_float($r)"
+            "str.doubleBits" -> "_double_bits($r)"
             "str.indexOf" -> "$r.find(${a[0]})"
             "str.startsWith" -> "$r.startswith(${a[0]})"
             "str.endsWith" -> "$r.endswith(${a[0]})"

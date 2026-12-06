@@ -145,6 +145,13 @@ function $toFloat(s) {
     return Math.fround(Number(s));
 }
 
+function $doubleBits(s) {
+    if (!$FLOAT.test(s)) throw new ForgeError("not a float: \"" + s + "\"");
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, Number(s));
+    return view.getBigInt64(0);
+}
+
 function $charAt(s, i) {
     return $get(s, i);
 }

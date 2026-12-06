@@ -1052,6 +1052,7 @@ object KotlinTarget : Target {
                 "str.toInt" -> call("__toInt")
                 "str.toLong" -> call("__toLong")
                 "str.toFloat" -> call("__toFloat")
+                "str.doubleBits" -> call("__doubleBits")
                 "str.indexOf", "List.indexOf" -> method("indexOf")
                 "str.startsWith" -> method("startsWith")
                 "str.endsWith" -> method("endsWith")

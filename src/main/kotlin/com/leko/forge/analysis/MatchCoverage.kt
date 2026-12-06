@@ -112,7 +112,7 @@ class MatchCoverage private constructor(context: Context) {
         }
         is ForgeParser.SplitPatternContext -> split(tree.element, tree.rest, type)
         is ForgeParser.SplitPatternArgContext -> split(tree.element, tree.rest, type)
-        is ForgeParser.ExprPatternContext -> value(tree.expression(), type)
+        is ForgeParser.ExprPatternContext -> if (TreeAttributes.attributes[tree]?.get("binding") != null) Wild else value(tree.expression(), type)
         is ForgeParser.ExpressionArgContext -> value(tree.exprPattern().expression(), type)
         // the labeled pattern arguments wrap one pattern
         else -> if (tree.childCount == 1 && tree.getChild(0) is ParserRuleContext) pattern(tree.getChild(0) as ParserRuleContext, type) else throw Unknown()
