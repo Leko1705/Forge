@@ -585,15 +585,17 @@ class Attr private constructor(context: Context) {
                 return null
             }
 
+            // a list of children, also an optional one (`args: List<Expr>?`)
+            val isList = childSym.type.let { it is ListType || it is OptionalType && it.elem is ListType }
             if (key == null) {
-                if (childSym.type is ListType) {
+                if (isList) {
                     log.diag(invalidToListDelegation(ctx.span, childName))
                 }
                 chk.checkAssignable(env.value.expected!!, value.attribType())
             }
             else {
                 withChildScope {
-                    if (childSym.type !is ListType) {
+                    if (!isList) {
                         log.diag(invalidListAccessDelegation(ctx.span, childName))
                     }
                     withDelegateIndexVarEnabled {

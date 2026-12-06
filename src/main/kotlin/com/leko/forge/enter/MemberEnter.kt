@@ -202,7 +202,7 @@ class MemberEnter private constructor(context: Context) {
     private fun isChildType(type: Type): Boolean {
         fun isNode(t: Type) = t is ComplexType && resolve.resolve(t) is NodeSymbol
         return when (type) {
-            is OptionalType -> isNode(type.elem)
+            is OptionalType -> isNode(type.elem) || type.elem is ListType && isChildType(type.elem)
             is ListType -> isNode(type.elem)
             is MapType -> isNode(type.value)
             else -> isNode(type)

@@ -104,9 +104,17 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
 
     // ---- types ---------------------------------------------------------------------------------------
 
-    /** Whether a field of this type holds children: a node, an optional node or a list of (optional) nodes. */
+    /** Whether a field of this type holds children: a node, an optional node or an (optional) list of (optional) nodes. */
     private fun holdsChildren(type: Type): Boolean = s.isNode(type) || type is OptionalType && s.isNode(type.elem) ||
-        type is ListType && (s.isNode(type.elem) || type.elem is OptionalType && s.isNode((type.elem as OptionalType).elem))
+        type is ListType && (s.isNode(type.elem) || type.elem is OptionalType && s.isNode((type.elem as OptionalType).elem)) ||
+        type is OptionalType && type.elem is ListType && holdsChildren(type.elem)
+
+    /**
+     * The class of an enum item with fields: its name, unless that is the enum's own (a Java class can not have a
+     * member class of its own name).
+     */
+    private fun itemClass(item: EnumItem): String =
+        if (id(item.itemName) == tid(item.enumName)) item.itemName + "__" else id(item.itemName)
 
     private fun jtype(type: Type): String = when (type) {
         IntType -> "Integer"
@@ -196,7 +204,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
                     line("            @Override public String toString() { return \"${item.itemName}\"; }")
                     line("        }")
                 } else {
-                    valueClass("        ", id(item.itemName), item.itemName, item.fields, "extends $e")
+                    valueClass("        ", itemClass(item), item.itemName, item.fields, "extends $e", qualified = true)
                 }
             }
             line("    }")
@@ -214,10 +222,15 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
     }
 
     /** A class compared by value, shown like a Kotlin data class. */
-    private fun valueClass(indent: String, cls: String, shownName: String, fields: Map<String, Type>, extends: String) {
+    /**
+     * A record, or an enum item with fields if [qualified]: the types of its fields are then qualified with the outer
+     * class, because inside the enum's class an item would hide a type of the same name (`enum Type { Type(t: Type) }`).
+     */
+    private fun valueClass(indent: String, cls: String, shownName: String, fields: Map<String, Type>, extends: String, qualified: Boolean = false) {
+        fun ft(t: Type): String = jtype(t).let { if (qualified && t is ComplexType) "$outer.$it" else it }
         line("${indent}public static final class $cls ${extends} {")
-        for ((f, t) in fields) line("$indent    public final ${jtype(t)} ${id(f)};")
-        line("$indent    public $cls(${fields.entries.joinToString(", ") { (f, t) -> "${jtype(t)} ${id(f)}" }}) {")
+        for ((f, t) in fields) line("$indent    public final ${ft(t)} ${id(f)};")
+        line("$indent    public $cls(${fields.entries.joinToString(", ") { (f, t) -> "${ft(t)} ${id(f)}" }}) {")
         for (f in fields.keys) line("$indent        this.${id(f)} = ${id(f)};")
         line("$indent    }")
         val eq = fields.keys.joinToString("") { " && java.util.Objects.equals(${id(it)}, other.${id(it)})" }
@@ -640,7 +653,7 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
         is Call -> call(v)
         is CreateRecord -> "new ${tid(v.target.name)}(${typedArgs(v.args, v.target.fields.values.toList())})"
         is CreateEnum -> if (v.target.fields.isEmpty()) "${tid(v.target.enumName)}.${id(v.target.itemName)}"
-            else "new ${tid(v.target.enumName)}.${id(v.target.itemName)}(${typedArgs(v.args, v.target.fields.values.toList())})"
+            else "new ${tid(v.target.enumName)}.${itemClass(v.target)}(${typedArgs(v.args, v.target.fields.values.toList())})"
         is CreateNode -> "new ${nodeClass(v.target)}(${typedArgs(v.args, v.target.fields.values.toList())})"
 
         is AccessRecordField -> when (v.target.name) {
@@ -799,9 +812,9 @@ private class JavaGeneration(private val module: LLIRModule, private val outer: 
     private val patterns = object : TargetSupport.Patterns {
         override fun fresh(): String = names.fresh("m")
         override fun isItem(subject: String, item: EnumItem): String =
-            "($subject instanceof ${tid(item.enumName)}.${if (item.fields.isEmpty()) "__" + item.itemName else id(item.itemName)})"
+            "($subject instanceof ${tid(item.enumName)}.${if (item.fields.isEmpty()) "__" + item.itemName else itemClass(item)})"
         override fun itemField(subject: String, item: EnumItem, field: String): String =
-            "((${tid(item.enumName)}.${id(item.itemName)}) $subject).${id(field)}"
+            "((${tid(item.enumName)}.${itemClass(item)}) $subject).${id(field)}"
         override fun sizeIs(subject: String, size: Int): String = "(__l($subject).size() == $size)"
         override fun notEmpty(subject: String): String = "(!__l($subject).isEmpty())"
         override fun element(subject: String, index: Int): String = "__l($subject).get($index)"

@@ -349,7 +349,12 @@ class LLIR private constructor(private val context: Context) {
         val delegates = ctx.inhDelegate().mapNotNull { delegate ->
             val name = delegate.child.text
             val childSym = resolve.resolve(nodeSym.type, name, Kind.VAL, Kind.VAL) ?: return@mapNotNull null
-            val child = if (childSym is AttributeSymbol) AccessNodeAttr(self, name, childSym.type) else AccessNodeField(node, self, name, childSym.type)
+            val access = if (childSym is AttributeSymbol) AccessNodeAttr(self, name, childSym.type) else AccessNodeField(node, self, name, childSym.type)
+            // an optional list of children (`args: List<Expr>?`) is the empty list when it is null
+            val optional = childSym.type as? OptionalType
+            val child = if (delegate.key != null && optional != null && optional.elem is ListType) {
+                Elvis(access, ListLiteral(emptyList(), optional.elem), optional.elem)
+            } else access
             val key = delegate.key?.transform()
             val binder = delegate.binder?.let { LocalRef(it.name, it.type) }
             val value = delegate.value.transform()

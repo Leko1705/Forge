@@ -379,6 +379,18 @@ fun childrenOf(p: MProg): List<str> = [
     "lowered scope " + p.stmts[0].lowered.code + " " + b(p.stmts[0].lowered != p.stmts[0]),
     "copied " + copied(p.stmts[0])
 ]
+// optional lists of children: their nodes are children like those of a list (inherited attributes, collections)
+node MGroup(items: List<MDecl>?, more: List<MDecl?>?)
+child syn MGroup.added: List<MDecl>? = if this.items == null then null else [MDecl("added")]
+inh MGroup.mscope { items[i] <- ["item ${i}"]  more[i] <- ["more ${i}"]  added[i] <- ["added ${i}"] }
+inh mgroup: MGroup? = null
+inh MGroup.mgroup { items[i] <- this  more[i] <- this }
+coll MGroup.names: List<str> = []
+contrib MDecl -> this.mgroup!!.names = names ++ [this.name + ":" + this.seen]
+fun optionalChildren(): List<str> = [
+    "optional children " + g.names.join(" ") + " " + (g.added!!).map { it.seen }.join(" ") + " " + MGroup(null, null).names.size.text()
+] where g = MGroup([MDecl("a"), MDecl("b")], [null, MDecl("c")])
+
 fun seenOf(d: MDecl?): str = if d == null then "none" else d.seen
 // a node that already has a parent is copied when it becomes a child of another one
 fun copied(s: MStmt): str = (s.code + " " + other.code + " " + b(other.stmts[0] != s) + " " + s.size.text()) where other = MBlock([s])
@@ -620,7 +632,7 @@ fun report(): List<str> = attributes(prog()) ++ [
     failing(),
     standard(),
     properties()
-] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ parsing() ++ binary()
+] ++ builtins() ++ flows() ++ forwardedFlows() ++ graphs() ++ children() ++ optionalChildren() ++ parsing() ++ binary()
 
 ext fun int.text(): str
 ext fun str.toInt(): int

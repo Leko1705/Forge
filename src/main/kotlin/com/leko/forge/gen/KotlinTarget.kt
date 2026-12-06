@@ -60,6 +60,7 @@ object KotlinTarget : Target {
             module.nodes.forEach { generateNode(it) }
             generateRuntimeVertices()
             module.enums.forEach { generateEnum(it) }
+            generateShadowAliases()
             module.records.forEach { generateRecord(it) }
             module.functions.forEach { generateFunction(it) }
             module.graphs.forEach { generateGraph(it) }
@@ -146,8 +147,9 @@ object KotlinTarget : Target {
         private fun generateClass(node: Node) {
             sb.appendLine("// node ${node.name}")
             // a child that already has a parent is copied: a node is the child of one node
-            fun holdsChildren(type: Type) = isNode(type) || type is OptionalType && isNode(type.elem) ||
-                type is ListType && (isNode(type.elem) || type.elem is OptionalType && isNode((type.elem as OptionalType).elem))
+            fun holdsChildren(type: Type): Boolean = isNode(type) || type is OptionalType && isNode(type.elem) ||
+                type is ListType && (isNode(type.elem) || type.elem is OptionalType && isNode((type.elem as OptionalType).elem)) ||
+                type is OptionalType && type.elem is ListType && holdsChildren(type.elem)
             sb.append("class ${id(node.name)}(")
             sb.append(node.fields.entries.joinToString(", ") { (name, type) -> (if (holdsChildren(type)) "" else "val ") + "${id(name)}: ${typeRepr(type)}" })
             sb.append(") : __Node()")
@@ -172,6 +174,9 @@ object KotlinTarget : Target {
                     type is ListType && isNode(type.elem) -> sb.appendLine("$INDENT${INDENT}this.${id(name)}.forEach { __c.add(it as __Node) }")
                     type is ListType && type.elem is OptionalType && isNode((type.elem as OptionalType).elem) ->
                         sb.appendLine("$INDENT${INDENT}this.${id(name)}.forEach { if (it != null) __c.add(it as __Node) }")
+                    // an optional list of (optional) nodes
+                    type is OptionalType && type.elem is ListType && holdsChildren(type.elem) ->
+                        sb.appendLine("$INDENT${INDENT}this.${id(name)}?.forEach { if (it != null) __c.add(it as __Node) }")
                 }
             }
             sb.appendLine("${INDENT}${INDENT}return __c")
@@ -306,13 +311,24 @@ object KotlinTarget : Target {
             sb.appendLine()
         }
 
+        /**
+         * Inside the sealed class of an enum, its items hide the types of the same name (`enum Type { Type(t: Type) }`):
+         * those are named there by a type alias, `__Shadowed_Type`.
+         */
+        private var shadowed: Set<String> = emptySet()
+        private val shadowAliases = linkedSetOf<String>()
+
+        private fun shadowedName(name: String): String = "__Shadowed_" + name
+
         private fun generateEnum(enum: LLIREnum) {
             sb.appendLine("// enum ${enum.name}")
             sb.appendLine("sealed class ${id(enum.name)}${typeParamList(enum.typeParams)} {")
+            shadowed = enum.items.map { it.itemName }.toSet()
+            val self = if (enum.name in shadowed) { shadowAliases += enum.name; shadowedName(enum.name) } else id(enum.name)
             for (item in enum.items) {
                 // an item has the type parameters its fields use; the others are Nothing (generic enums are covariant)
                 val own = itemTypeParams(enum, item)
-                val supertype = id(enum.name) + if (enum.typeParams.isEmpty()) "" else enum.typeParams.joinToString(", ", "<", ">") { if (it in own) it else "kotlin.Nothing" }
+                val supertype = self + if (enum.typeParams.isEmpty()) "" else enum.typeParams.joinToString(", ", "<", ">") { if (it in own) it else "kotlin.Nothing" }
                 if (item.fields.isEmpty()) {
                     sb.appendLine("${INDENT}data object ${id(item.itemName)} : $supertype()")
                 }
@@ -321,8 +337,19 @@ object KotlinTarget : Target {
                     sb.appendLine("${INDENT}data class ${id(item.itemName)}${typeParamList(own)}($params) : $supertype()")
                 }
             }
+            shadowed = emptySet()
             sb.appendLine("}")
             sb.appendLine()
+        }
+
+        /** The type aliases of the types that enum items hide (see [shadowed]). */
+        private fun generateShadowAliases() {
+            for (name in shadowAliases) {
+                val n = genericParams[name] ?: 0
+                val params = if (n == 0) "" else (0 until n).joinToString(", ", "<", ">") { "T$it" }
+                sb.appendLine("typealias ${shadowedName(name)}$params = ${id(name)}$params")
+            }
+            if (shadowAliases.isNotEmpty()) sb.appendLine()
         }
 
         /** `<out A, out B>`: generic records and enums are covariant. */
@@ -708,7 +735,7 @@ object KotlinTarget : Target {
             is MapType -> "kotlin.collections.Map<${typeRepr(type.key)}, ${typeRepr(type.value)}>"
             is SetType -> "kotlin.collections.Set<${typeRepr(type.elem)}>"
             is OptionalType -> if (type.elem is FunctionType) "(${typeRepr(type.elem)})?" else "${typeRepr(type.elem)}?"
-            is ComplexType -> id(type.name) + when {
+            is ComplexType -> (if (type.name in shadowed) { shadowAliases += type.name; shadowedName(type.name) } else id(type.name)) + when {
                 type.args.isNotEmpty() -> type.args.joinToString(", ", "<", ">") { typeRepr(it) }
                 // a generic type without type arguments (where Forge does not know them): any of its values
                 else -> genericParams[type.name]?.let { n -> List(n) { "*" }.joinToString(", ", "<", ">") } ?: ""

@@ -153,6 +153,15 @@ fun short(name: str, n: int): str = "$name has $n, \$name"
 fun later(n: int): int = if n > 0 then n else TODO("negative numbers")
 fun nested(): str = short("x", later(2)) + " " + "${"a${"b${1}"}"}" + " ${[1, 2].size} ${{ x: int -> x }(3)}"
 
+// an item named like its enum, and one named like a record: inside the enum, the types keep their meaning
+record Ref { name: str }
+enum Kind { INT, Kind(of: Kind), Ref(target: Ref) }
+fun Kind.show(): str = match this {
+    Kind.INT -> "int"
+    Kind.Kind(k) -> "kind(${k.show()})"
+    Kind.Ref(r) -> "ref ${r.name}"
+}
+
 fun report(): List<str> = [
     modules(),
     traits(),
@@ -180,5 +189,6 @@ fun report(): List<str> = [
     [(2, "b"), (1, "a")].sortedBy({ p -> p.0 }).map({ p -> p.1 }).join(""),
     "${[1, 2, 3, 4].fold(0, { a, x -> a + x })}",
     [1,2,3,4,5].groupBy({ x -> x % 2 })[1].map({ x -> x.str() }).join(" "),
-    "esc \${x} ${"in${1 + 1}ner"}"
+    "esc \${x} ${"in${1 + 1}ner"}",
+    Kind.Kind(Kind.Kind(Kind.INT)).show() + " " + Kind.Ref(Ref("r")).show()
 ]
