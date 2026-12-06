@@ -449,6 +449,25 @@ function $claim(v) {
 }
 
 /** Copies of the nodes in v (a node, null, or an array of them), for the copy of the node it is a field of. */
+function $needsSpan(v) {
+    if (v instanceof $Node) return v.$span === null;
+    if (Array.isArray(v)) return v.some($needsSpan);
+    if (v instanceof $Map) { for (const e of v.m.values()) if ($needsSpan(e[1])) return true; }
+    return false;
+}
+
+function $markSpan(v, span) {
+    if (v instanceof $Node) {
+        if (v.$span !== null) return;
+        v.$span = span;
+        for (const c of v.$children()) $markSpan(c, span);
+    } else if (Array.isArray(v)) {
+        for (const x of v) $markSpan(x, span);
+    } else if (v instanceof $Map) {
+        for (const e of v.m.values()) $markSpan(e[1], span);
+    }
+}
+
 function $copyChildren(v) {
     if (v instanceof $Node) return v.$copy();
     if (Array.isArray(v)) return v.map($copyChildren);
@@ -1453,15 +1472,19 @@ class $ParseScope {
         return into.ok;
     }
 
+    /**
+     * Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins. The
+     * nodes are the value, those in the lists (and tuples) and maps of the value, and the children of those nodes, as
+     * far as they have no position yet.
+     */
     record(value, start, end) {
-        if (!(value instanceof $Node) || value.$span !== null) return;
+        if (!$needsSpan(value)) return;
         const from = Math.floor(this.skippedFrom(start) / this.unit);
         const to = Math.floor((end + this.unit - 1) / this.unit);
-        if (this.data === null) {
-            value.$span = new Span(this.source, this.lineOf(from), this.columnOf(from), from, to - from, this.text.substring(from, Math.max(from, to)));
-        } else {
-            value.$span = new Span(this.source, 0, 0, from, to - from, "");
-        }
+        const span = this.data === null
+            ? new Span(this.source, this.lineOf(from), this.columnOf(from), from, to - from, this.text.substring(from, Math.max(from, to)))
+            : new Span(this.source, 0, 0, from, to - from, "");
+        $markSpan(value, span);
     }
 
     skippedFrom(from) {

@@ -1303,13 +1303,37 @@ struct PScope {
         return offset - (k + 1) + 1;
     }
 
+    /**
+     * Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins. The
+     * nodes are the value, those in the lists (and tuples) and maps of the value, and the children of those nodes, as
+     * far as they have no position yet.
+     */
     void record(const V& value, long start, long end) {
-        if (value.tag != V::NODE || !value.as<Node>().span.is_null()) return;
+        if (!needs_span(value)) return;
         long from = skip_from(start) / unit;
         long to = (end + unit - 1) / unit;
-        value.as<Node>().span = binary
+        V span = binary
             ? new_span(V(), I(0), I(0), I(from), I(to - from), S(""))
             : new_span(V(), I(line_of(from)), I(column_of(from)), I(from), I(to - from), S(text.substr(from, std::max(0L, to - from))));
+        mark_span(value, span);
+    }
+
+    static bool needs_span(const V& v) {
+        if (v.tag == V::NODE) return v.as<Node>().span.is_null();
+        if (v.tag == V::LIST) { for (auto& x : v.as<List>()) if (needs_span(x)) return true; }
+        else if (v.tag == V::MAP) { for (auto& e : entries(v)) if (needs_span(e.second)) return true; }
+        return false;
+    }
+
+    static void mark_span(const V& v, const V& span) {
+        if (v.tag == V::NODE) {
+            Node& n = v.as<Node>();
+            if (!n.span.is_null()) return;
+            n.span = span;
+            for (auto& c : children(n)) mark_span(c, span);
+        }
+        else if (v.tag == V::LIST) { for (auto& x : v.as<List>()) mark_span(x, span); }
+        else if (v.tag == V::MAP) { for (auto& e : entries(v)) mark_span(e.second, span); }
     }
 
     V operand() {

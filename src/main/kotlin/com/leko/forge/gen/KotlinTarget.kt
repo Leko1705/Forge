@@ -706,7 +706,8 @@ object KotlinTarget : Target {
                 val params = (0 until n).joinToString(", ") { "out A$it" }
                 val fields = (0 until n).joinToString(", ") { "val e$it: A$it" }
                 sb.appendLine("/** A tuple of $n values: `t.0` is `t.e0`. */")
-                sb.appendLine("data class __Tuple$n<$params>($fields) {")
+                sb.appendLine("data class __Tuple$n<$params>($fields) : __AnyTuple {")
+                sb.appendLine("${INDENT}override val __values: kotlin.collections.List<kotlin.Any?> get() = kotlin.collections.listOf(${(0 until n).joinToString(", ") { "e$it" }})")
                 sb.appendLine("${INDENT}override fun toString(): kotlin.String = \"(\" + ${(0 until n).joinToString(" + \", \" + ") { "e$it" }} + \")\"")
                 sb.appendLine("}")
                 sb.appendLine()

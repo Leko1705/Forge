@@ -449,6 +449,9 @@ rule Calc.notNumber: str -> !number w:'\w+' { w }
 rule Calc.word: str -> w:'[a-z]+' (',' '[a-z]+')+ { w }
 rule Calc.quoted: str -> '"(\\.|[^"\\])*"'
 rule Calc.assign: str -> n:ident '=(?!=)' v:number { n + ":" + v }
+// nodes built in a list and in a lambda of a producer, and their children, get the position of the rule
+rule Calc.lets: List<SStmt> -> names:ident+ ':' n:number { names.map { Let(it, SNum(n.toInt())) } }
+rule Calc.pairs: List<(SStmt, int)> -> 'pair' e:expr { [(Show(Neg(e)), 1)] }
 
 record Header {
     version: int,
@@ -476,8 +479,11 @@ fun parsing(): List<str> = [
     Calc.word("ab, cd,ef"),
     Calc.quoted("\"a\\\"b\""),
     Calc.assign("x = 12"),
-    spans(Calc.program("let x = 1\n  print  x + 2"))
+    spans(Calc.program("let x = 1\n  print  x + 2")),
+    "built " + strs(Calc.lets("a\n b: 1").map { at(it) + "/" + atExpr((it as Let).value) }) + " " + strs(Calc.pairs(" pair 7").map { at(it.0) + "/" + atExpr((it.0 as Show).value) })
 ]
+fun at(n: SStmt): str = if s == null then "none" else s.line.text() + ":" + s.column.text() where s = spanOf(n)
+fun atExpr(n: SExpr): str = if s == null then "none" else s.line.text() + ":" + s.column.text() where s = spanOf(n)
 syn SStmt.repr: str
 syn Let.repr: str = "let " + this.name + " = " + this.value.show
 syn Show.repr: str = "print " + this.value.show

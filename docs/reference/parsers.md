@@ -89,6 +89,10 @@ by their rule in these messages.
 `spanOf(node)` returns the `Span` a node was parsed from, or `null` for a node that was built rather than parsed. A
 `Span` has the fields `source`, `line`, `column`, `offset`, `length` and `text`.
 
+A node gets the span of the innermost rule that returned it. That includes the nodes a producer builds inside a
+list, a tuple or a map, as in `{ names.map { Let(it, Num(n)) } }`, and the children of those nodes that have no
+position yet: they all get the span of the rule.
+
 ---
 
 ← [Graphs and flows](graphs.md) · [Language reference](README.md) · Next: [The standard library](standard-library.md) →

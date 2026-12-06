@@ -474,6 +474,9 @@ fun __preorder(node: __Node): kotlin.collections.List<__Node> {
     return result
 }
 
+/** The tuple classes (`__Tuple2`, ...): their elements. */
+interface __AnyTuple { val __values: kotlin.collections.List<kotlin.Any?> }
+
 /** A child for a new node: [value] itself, or a copy of the nodes in it that already have a parent. */
 fun __claim(value: kotlin.Any?): kotlin.Any? = when (value) {
     is __Node -> if (value.__parent != null) value.__copy() else value

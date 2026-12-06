@@ -81,7 +81,8 @@ target is the owner applies its contribution. A node with several contributions 
 in the order of their declarations.
 
 The tree a collection goes through is the one that was parsed or built. The trees that child attributes compute are
-not part of it.
+not part of it, and neither are the trees that nodes [forward](#forwarding) to: the contributions of their nodes are
+not collected, and a collection that numbers nodes, such as a list of all functions, does not contain them.
 
 ## Circular attributes
 

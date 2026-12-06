@@ -1014,16 +1014,31 @@ let column_of s offset =
   let rec back i = if i < 0 then -1 else if s.text.[i] = '\n' then i else back (i - 1) in
   offset - (back (min (offset - 1) (String.length s.text - 1)) + 1) + 1
 
+(* The nodes a rule returned: the value, those in the lists (and tuples) and maps of the value, and the children of
+   those nodes, as far as they have no position yet. *)
+let rec needs_span v = match v with
+  | Node n -> is_null n.span
+  | List a -> Array.exists needs_span a
+  | Map a -> Array.exists (fun (_, x) -> needs_span x) a
+  | _ -> false
+
+let rec mark_span v span = match v with
+  | Node n when is_null n.span -> n.span <- span; List.iter (fun c -> mark_span (Node c) span) (children n)
+  | List a -> Array.iter (fun x -> mark_span x span) a
+  | Map a -> Array.iter (fun (_, x) -> mark_span x span) a
+  | _ -> ()
+
+(* Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins. *)
 let record s value start e =
-  match value with
-  | Node n when n.span = Null ->
+  if needs_span value then begin
     let from = skip_from s start / s.unit in
     let t = (e + s.unit - 1) / s.unit in
-    n.span <-
+    let span =
       (if s.binary then new_span (match s.source with Some x -> Str x | None -> Null) (Int 0) (Int 0) (Int from) (Int (t - from)) (Str "")
        else new_span (match s.source with Some x -> Str x | None -> Null) (Int (line_of s from)) (Int (column_of s from)) (Int from) (Int (t - from))
-           (Str (String.sub s.text from (max 0 (t - from)))))
-  | _ -> ()
+           (Str (String.sub s.text from (max 0 (t - from))))) in
+    mark_span value span
+  end
 
 let rec apply_prec s r precedence =
   let start = s.pos in

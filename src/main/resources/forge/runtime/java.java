@@ -1146,13 +1146,37 @@
             return into.ok;
         }
 
+        /**
+         * Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins.
+         * The nodes are the value, those in the lists (and tuples) and maps of the value, and the children of those
+         * nodes, as far as they have no position yet.
+         */
         void record(Object value, int start, int end) {
-            if (!(value instanceof __Node) || ((__Node) value).__span != null) return;
+            if (!needsSpan(value)) return;
             int from = skippedFrom(start) / unit;
             int to = (end + unit - 1) / unit;
-            ((__Node) value).__span = bytes == null
+            Span span = bytes == null
                 ? new Span(source, lineOf(from), columnOf(from), from, to - from, text.substring(from, Math.max(from, to)))
                 : new Span(source, 0, 0, from, to - from, "");
+            mark(value, span);
+        }
+
+        static boolean needsSpan(Object value) {
+            if (value instanceof __Node) return ((__Node) value).__span == null;
+            if (value instanceof java.util.List) { for (Object x : (java.util.List<?>) value) if (needsSpan(x)) return true; }
+            else if (value instanceof java.util.Map) { for (Object x : ((java.util.Map<?, ?>) value).values()) if (needsSpan(x)) return true; }
+            return false;
+        }
+
+        static void mark(Object value, Span span) {
+            if (value instanceof __Node) {
+                __Node n = (__Node) value;
+                if (n.__span != null) return;
+                n.__span = span;
+                for (__Node c : n.__children()) mark(c, span);
+            }
+            else if (value instanceof java.util.List) { for (Object x : (java.util.List<?>) value) mark(x, span); }
+            else if (value instanceof java.util.Map) { for (Object x : ((java.util.Map<?, ?>) value).values()) mark(x, span); }
         }
 
         int skippedFrom(int from) {

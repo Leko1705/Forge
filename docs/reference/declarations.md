@@ -33,7 +33,8 @@ colon of its declaration, `node Function(...): Decl`, and any number of further 
 An interface node can itself implement another interface, `node Stmt: Vertex`. Every node implements the builtin
 interface `Vertex`, which is what the [graphs](graphs.md) are made of.
 
-Fields whose type is a node, an optional node or a list of nodes are the *children* of the node. Constructing a node
+Fields whose type is a node, an optional node or a list of (optional) nodes, also an optional list such as
+`args: List<Expr>?`, are the *children* of the node. Constructing a node
 makes it the parent of its children, and the inherited attributes of a child are given by its parent. A node has one
 parent: a node that already has one and becomes the child of another node is copied, the whole tree below it with it,
 so that the original stays where it was. Fields of any other type are plain values.

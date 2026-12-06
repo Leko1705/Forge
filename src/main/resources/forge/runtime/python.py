@@ -330,6 +330,28 @@ class _Node(Vertex):
         return self._name + "(" + ", ".join(_show(getattr(self, f)) for f in self._fields) + ")"
     __repr__ = __str__
 
+def _needs_span(v):
+    if isinstance(v, _Node):
+        return v._span is None
+    if isinstance(v, list):
+        return any(_needs_span(x) for x in v)
+    if isinstance(v, dict):
+        return any(_needs_span(x) for x in v.values())
+    return False
+
+def _mark_span(v, span):
+    if isinstance(v, _Node):
+        if v._span is None:
+            v._span = span
+            for c in v._children():
+                _mark_span(c, span)
+    elif isinstance(v, list):
+        for x in v:
+            _mark_span(x, span)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _mark_span(x, span)
+
 def _claim(v):
     """A child for a new node: v itself, or a copy of the nodes in it that already have a parent."""
     if isinstance(v, _Node):
@@ -1236,14 +1258,18 @@ class _ParseScope:
         return into.ok
 
     def record(self, value, start, end):
-        if not isinstance(value, _Node) or value._span is not None:
+        """Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins.
+        The nodes are the value, those in the lists (and tuples) and maps of the value, and the children of those
+        nodes, as far as they have no position yet."""
+        if not _needs_span(value):
             return
         frm = self.skipped_from(start) // self.unit
         to = (end + self.unit - 1) // self.unit
         if self.data is None:
-            value._span = Span(self.source, self.line_of(frm), self.column_of(frm), frm, to - frm, self.text[frm:max(frm, to)])
+            span = Span(self.source, self.line_of(frm), self.column_of(frm), frm, to - frm, self.text[frm:max(frm, to)])
         else:
-            value._span = Span(self.source, 0, 0, frm, to - frm, "")
+            span = Span(self.source, 0, 0, frm, to - frm, "")
+        _mark_span(value, span)
 
     def skipped_from(self, frm):
         if self.skip is None or frm % self.unit != 0:

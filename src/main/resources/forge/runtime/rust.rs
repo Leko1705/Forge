@@ -357,6 +357,28 @@ pub mod rt {
         r
     }
 
+    fn needs_span(v: &V) -> bool {
+        match v {
+            V::Node(n) => is_null(&n.span.borrow()),
+            V::List(l) => l.iter().any(needs_span),
+            V::Map(m) => m.iter().any(|(_, x)| needs_span(x)),
+            _ => false,
+        }
+    }
+
+    fn mark_span(v: &V, span: &V) {
+        match v {
+            V::Node(n) => {
+                if !is_null(&n.span.borrow()) { return; }
+                *n.span.borrow_mut() = span.clone();
+                for c in children(n) { mark_span(&c, span); }
+            }
+            V::List(l) => for x in l.iter() { mark_span(x, span); },
+            V::Map(m) => for (_, x) in m.iter() { mark_span(x, span); },
+            _ => {}
+        }
+    }
+
     fn has_parent(v: &V) -> bool { match v { V::Node(n) => !is_null(&n.parent.borrow()), _ => false } }
 
     /** A child for a new node: v itself, or a copy of the nodes in it that already have a parent. */
@@ -1076,9 +1098,13 @@ pub mod rt {
             match self.text[..upto].iter().rposition(|&c| c == b'\n') { Some(i) => offset - i, None => offset + 1 }
         }
 
+        /**
+         * Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins.
+         * The nodes are the value, those in the lists (and tuples) and maps of the value, and the children of those
+         * nodes, as far as they have no position yet.
+         */
         fn record(&self, value: &V, start: usize, end: usize) {
-            let V::Node(n) = value else { return };
-            if !is_null(&n.span.borrow()) { return; }
+            if !needs_span(value) { return; }
             let from = self.skip_from(start) / self.unit;
             let to = (end + self.unit - 1) / self.unit;
             let span = if self.binary {
@@ -1087,7 +1113,7 @@ pub mod rt {
                 let text = String::from_utf8_lossy(&self.text[from..to.max(from)]).to_string();
                 new_span(V::Null, V::Int(self.line_of(from) as i32), V::Int(self.column_of(from) as i32), V::Int(from as i32), V::Int((to - from) as i32), s(&text))
             };
-            *n.span.borrow_mut() = span;
+            mark_span(value, &span);
         }
 
         pub fn operand(&mut self) -> R {

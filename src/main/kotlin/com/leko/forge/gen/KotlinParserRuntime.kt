@@ -403,15 +403,40 @@ class __ParseScope(
         return into.ok
     }
 
-    /** Remembers where a node was parsed from; the innermost rule that returned it wins. */
+    /**
+     * Remembers where the nodes a rule returned were parsed from; the innermost rule that returned a node wins. The
+     * nodes are the value, those in the lists, tuples and maps of the value, and the children of those nodes, as far
+     * as they have no position yet: a node built in a producer, `{ ds.map { VarDef(it) } }`, gets that of the rule.
+     */
     private fun record(value: kotlin.Any?, start: kotlin.Int, end: kotlin.Int) {
-        if (value !is __Node || value.__span != null) return
+        if (!needsSpan(value)) return
         val from = skippedFrom(start) / unit
         val to = (end + unit - 1) / unit
-        value.__span = if (bytes == null) {
+        val span = if (bytes == null) {
             Span(source, lineOf(from), columnOf(from), from, to - from, text.substring(from, kotlin.math.max(from, to)))
         } else {
             Span(source, 0, 0, from, to - from, "")
+        }
+        mark(value, span)
+    }
+
+    private fun needsSpan(value: kotlin.Any?): kotlin.Boolean = when (value) {
+        is __Node -> value.__span == null
+        is kotlin.collections.List<*> -> value.any { needsSpan(it) }
+        is kotlin.collections.Map<*, *> -> value.values.any { needsSpan(it) }
+        is __AnyTuple -> value.__values.any { needsSpan(it) }
+        else -> false
+    }
+
+    private fun mark(value: kotlin.Any?, span: Span) {
+        when (value) {
+            is __Node -> if (value.__span == null) {
+                value.__span = span
+                for (c in value.__children) mark(c, span)
+            }
+            is kotlin.collections.List<*> -> for (x in value) mark(x, span)
+            is kotlin.collections.Map<*, *> -> for (x in value.values) mark(x, span)
+            is __AnyTuple -> for (x in value.__values) mark(x, span)
         }
     }
 

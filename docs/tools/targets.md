@@ -17,6 +17,11 @@ function per rule. Names that start with `__` are reserved for the runtime.
 External functions (`ext fun`) are extension functions that the program defines in the same package, so
 `ext fun int.text(): str` is implemented as `fun Int.text(): String`.
 
+The generated code names Kotlin's own types by their full names (`kotlin.String`), so nodes, records and enums may be
+called `String`, `Int` or `Array`. Hand written code in the same package sees the declarations of the package first,
+though: there `String` means the node. Import the Kotlin type by name, `import kotlin.String`, in the files of the
+package that need it, or put the generated code in a package of its own.
+
 ## The other targets
 
 | Target   | File                     | Values                                                         | External functions                                |
